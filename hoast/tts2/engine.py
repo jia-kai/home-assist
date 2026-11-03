@@ -42,6 +42,15 @@ class TTSConfig:
             each segment's trailing speed-adjusted gap. Excess is rejected
             before frame expansion, flow, decoder or retained audio allocation.
 
+        cpu_runtime_cache_capacity:
+            Maximum retained records per typed CPU runtime/snippets cache
+            category for each stage and stream; this is not a byte or utterance
+            count. Zero disables per-stage retention. The global oneDNN cache
+            is controlled independently. Must be an integer in [0, 2147483647],
+            matching the qualified native property's signed 32-bit range.
+            Set before loading language resources; recreate the engine to resize
+            already compiled stages. Accepted large values are not memory-qualified.
+
     """
 
     model_path: Path = DEFAULT_MODEL
@@ -101,10 +110,22 @@ class TTSConfig:
     max_audio_seconds: float = 30.0
     """Inclusive waveform duration in seconds, including all inter-segment/end gaps."""
 
+    cpu_runtime_cache_capacity: int = 32
+    """Entry limit per typed CPU cache category/stage/stream; zero disables retention.
+
+    This is not a byte or utterance limit; the global oneDNN cache is independent.
+    """
+
     def __post_init__(self) -> None:
         """Reject invalid resource, precision-independent synthesis and RNG settings."""
         if type(self.threads) is not int or self.threads not in (1, 2):
             raise ValueError("threads must be one or two")
+        if type(self.cpu_runtime_cache_capacity) is not int:
+            raise TypeError("cpu_runtime_cache_capacity must be an integer")
+        if not 0 <= self.cpu_runtime_cache_capacity <= 2**31 - 1:
+            raise ValueError(
+                "cpu_runtime_cache_capacity must be between 0 and 2147483647"
+            )
         if self.backend not in ("cpu", "hybrid", "GPU"):
             raise ValueError("Unknown synthesis backend")
         if self.gpu_precision not in ("f16", "f32"):
@@ -141,7 +162,7 @@ class TTSConfig:
 
 
 class Stage:
-    """One synchronous graph request retaining outputs only until the next call."""
+    """One synchronous request with borrowed outputs and bounded CPU shape caches."""
 
     device: str
     """Explicit CPU/GPU execution device, with no implicit fallback."""
@@ -161,7 +182,13 @@ class Stage:
     def __init__(
         self, core: ov.Core, path: Path, config: TTSConfig, device: str
     ) -> None:
-        """Compile a local graph, preserving FP32 precision and bounded CPU streams.
+        """Compile a graph with FP32 CPU streams and bounded shape-primitive retention.
+
+        CPU dynamic-shape runtime/snippets caches use the configured maximum
+        records per cache category, stage and stream. Zero disables retention,
+        independently of the process-global oneDNN cache policy. GPU compilation
+        omits the CPU-only property. This internal OpenVINO property is qualified
+        on 2026.3.1; unsupported runtimes fail rather than weakening controls.
 
         Args:
             core:
@@ -171,7 +198,7 @@ class Stage:
                 Existing XML artifact, with its matching binary in the same directory.
 
             config:
-                Validated CPU budget and profiling selection.
+                Validated CPU budget, cache capacity and profiling selection.
 
             device:
                 Explicit CPU or GPU device; failure propagates without fallback.
@@ -186,7 +213,10 @@ class Stage:
         }
         if device == "CPU":
             properties.update(
-                INFERENCE_NUM_THREADS=config.threads, ENABLE_CPU_PINNING=False
+                INFERENCE_NUM_THREADS=config.threads,
+                ENABLE_CPU_PINNING=False,
+                # Thousands of shape-specialized convolutions can retain GiBs.
+                CPU_RUNTIME_CACHE_CAPACITY=config.cpu_runtime_cache_capacity,
             )
         self.device = device
         self.precision_hint = properties["INFERENCE_PRECISION_HINT"]
@@ -306,6 +336,11 @@ class TTS:
         self, config: TTSConfig | None = None, *, playback_only: bool = False
     ) -> None:
         """Initialize ownership without loading unrelated languages or starting workers.
+
+        Non-playback construction requests the process-global oneDNN cache
+        policy before creating this engine's core. Embedders must establish
+        that policy before any prior OpenVINO CPU model use; environment changes
+        cannot clear a native cache that is already initialized.
 
         Args:
             config:
@@ -437,10 +472,13 @@ class TTS:
         )
         self._resources[language] = resources
         logger.info(
-            "tts2.load language=%s threads=%d backend=%s",
+            "tts2.load language=%s threads=%d backend=%s cpu_runtime_cache_capacity=%s",
             language,
             self.config.threads,
             self.config.backend,
+            self.config.cpu_runtime_cache_capacity
+            if self.config.backend != "GPU"
+            else None,
         )
         return resources
 

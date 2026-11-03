@@ -41,6 +41,10 @@ module CLIs:
 
 ```python
 from pathlib import Path
+from hoast.process_policy import configure_cpu_primitive_cache
+
+configure_cpu_primitive_cache()  # Before any OpenVINO CPU model use in this process.
+
 from hoast.stt2 import STT, STTConfig
 from hoast.tts2 import TTS, TTSConfig
 
@@ -96,7 +100,21 @@ Permanent model assets and their legal/frontend resources live under
 `models/stt2`, `models/tts2` and `models/vad`. Compilation/download caches are
 disposable. Keep benchmark evidence outside `.cache` before resetting it.
 
-## Intermediate-memory release
+## CPU primitive caches and intermediate-memory release
+
+CPU TTS compilation bounds OpenVINO's shape-specific runtime/snippets caches to
+**32 entries per typed cache category, stage and stream**. Set
+`TTSConfig(cpu_runtime_cache_capacity=...)` before first synthesis to adjust the
+bound; zero disables this layer. Recreate the engine to resize compiled stages.
+The count is not bytes or utterances, and large accepted values are not qualified
+as memory-safe. Early process policy and CPU-budget setup keep oneDNN's independent
+global primitive cache disabled, using both environment spellings. Its global
+policy must precede native cache initialization;
+direct API embedders should apply it explicitly as shown above, using a fresh
+interpreter if an OpenVINO CPU model was already used. It affects other oneDNN
+CPU consumers in the process. See [causal comparisons and limitations](memory-diagnostics.md#cpu-synthesis-primitive-cache-policy),
+including the internal-property compatibility requirement, small floating-point
+waveform differences and potential latency cost.
 
 STT2 and TTS2 expose `release_memory()` and the configuration flag
 `release_after_call=True` for explicit OpenVINO experiments. Cleanup happens

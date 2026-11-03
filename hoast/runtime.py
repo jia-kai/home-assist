@@ -6,6 +6,7 @@ import psutil
 from threadpoolctl import ThreadpoolController, threadpool_limits
 
 from .logging import get_logger
+from .process_policy import configure_cpu_primitive_cache
 
 logger = get_logger(__name__)
 _initial_affinity: frozenset[int] | None = None
@@ -19,6 +20,10 @@ def configure_cpu_budget(threads: int) -> tuple[int, ...]:
     or two of the CPUs allowed at the first call, never CPUs outside that mask.
     Existing threads are included because numerical libraries may create pools
     during import. Driver/helper threads may exist, but execute within this budget.
+    Also establish the process-wide oneDNN no-retention policy before these
+    entrypoints compile CPU models. This cannot reconfigure a native cache that
+    an embedding application already initialized; such callers must apply
+    configure_cpu_primitive_cache before their first OpenVINO CPU model use.
 
     Args:
         threads:
@@ -28,6 +33,7 @@ def configure_cpu_budget(threads: int) -> tuple[int, ...]:
     global _initial_affinity
     if threads not in (1, 2):
         raise ValueError("CPU budget must be one or two")
+    configure_cpu_primitive_cache()
     os.environ.update(
         OMP_NUM_THREADS=str(threads),
         MKL_NUM_THREADS=str(threads),

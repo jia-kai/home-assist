@@ -11,6 +11,23 @@ _PR_SET_THP_DISABLE = 41
 _PR_GET_THP_DISABLE = 42
 
 
+def configure_cpu_primitive_cache() -> None:
+    """Request no process-global oneDNN primitive retention before CPU model use.
+
+    Both environment spellings are overwritten deliberately: ONEDNN takes
+    precedence over DNNL. The setting also affects other oneDNN CPU consumers
+    in this process and is inherited by children. It must precede the first
+    native cache initialization; changing environment cannot clear an existing
+    cache. Embedders must call this before using any OpenVINO CPU model, in a
+    fresh interpreter if one was already used. This is not native readback.
+    """
+    os.environ.update(
+        ONEDNN_PRIMITIVE_CACHE_CAPACITY="0",
+        DNNL_PRIMITIVE_CACHE_CAPACITY="0",
+    )
+    logger.info("memory.cpu_primitive_cache status=configured capacity=0 scope=process")
+
+
 def disable_transparent_huge_pages() -> None:
     """Disable Linux THP for this process and verify the effective process policy.
 

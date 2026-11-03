@@ -22,6 +22,8 @@ services:
       - OMP_NUM_THREADS=2
       - MKL_NUM_THREADS=2
       - NUMEXPR_NUM_THREADS=1
+      - ONEDNN_PRIMITIVE_CACHE_CAPACITY=0
+      - DNNL_PRIMITIVE_CACHE_CAPACITY=0
       - XDG_RUNTIME_DIR=/run/user/1000
       - XDG_CACHE_HOME=/workspace/src/.cache
       - PULSE_SERVER=unix:/run/user/1000/pulse/native

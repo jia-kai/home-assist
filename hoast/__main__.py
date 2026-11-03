@@ -1,7 +1,10 @@
 """Run the configured voice assistant; use --text for the stdin/stdout interface."""
 
 from .logging import configure_logging, get_logger
-from .process_policy import disable_transparent_huge_pages
+from .process_policy import (
+    configure_cpu_primitive_cache,
+    disable_transparent_huge_pages,
+)
 
 logger = get_logger(__name__)
 
@@ -15,6 +18,7 @@ def main() -> None:
         logger.exception("memory.thp status=failed scope=process")
         raise SystemExit(1) from None
 
+    configure_cpu_primitive_cache()
     # Keep heavy imports lazy so native allocations inherit the THP policy.
     from .llm_cli import main as run_assistant
 

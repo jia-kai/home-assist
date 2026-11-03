@@ -2,6 +2,7 @@
 
 import errno
 import logging
+import os
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -82,28 +83,72 @@ def test_entrypoint_stops_on_policy_failure(monkeypatch: pytest.MonkeyPatch) -> 
         "disable_transparent_huge_pages",
         Mock(side_effect=OSError(errno.EPERM, "denied")),
     )
+    cache_policy = Mock()
+    monkeypatch.setattr(entrypoint, "configure_cpu_primitive_cache", cache_policy)
     monkeypatch.setitem(sys.modules, "hoast.llm_cli", SimpleNamespace(main=application))
     with pytest.raises(SystemExit) as failure:
         entrypoint.main()
     assert failure.value.code == 1
+    cache_policy.assert_not_called()
     application.assert_not_called()
 
 
+def test_primitive_cache_policy_overwrites_conflicts_and_preserves_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Set both oneDNN capacity spellings to zero without changing other variables.
+
+    Args:
+        monkeypatch:
+            Provides conflicting initial cache settings and an unrelated variable.
+
+    """
+    monkeypatch.setenv("ONEDNN_PRIMITIVE_CACHE_CAPACITY", "17")
+    monkeypatch.setenv("DNNL_PRIMITIVE_CACHE_CAPACITY", "23")
+    monkeypatch.setenv("UNRELATED_POLICY_TEST", "preserve-me")
+
+    process_policy.configure_cpu_primitive_cache()
+    names = (
+        "ONEDNN_PRIMITIVE_CACHE_CAPACITY",
+        "DNNL_PRIMITIVE_CACHE_CAPACITY",
+        "UNRELATED_POLICY_TEST",
+    )
+    expected = {name: os.environ[name] for name in names}
+    process_policy.configure_cpu_primitive_cache()
+
+    assert os.environ["ONEDNN_PRIMITIVE_CACHE_CAPACITY"] == "0"
+    assert os.environ["DNNL_PRIMITIVE_CACHE_CAPACITY"] == "0"
+    assert os.environ["UNRELATED_POLICY_TEST"] == "preserve-me"
+    assert {name: os.environ[name] for name in names} == expected
+
+
 def test_entrypoint_applies_policy_before_heavy_imports() -> None:
-    """Check import ordering in a fresh interpreter without numerical libraries."""
+    """Check import ordering and conflicting environment handling in a subprocess."""
     script = """
 import importlib.abc
 import importlib.util
+import os
 import sys
 from hoast import __main__ as entrypoint
 assert not any(name in sys.modules for name in ("numpy", "openvino", "hoast.llm_cli"))
+os.environ["ONEDNN_PRIMITIVE_CACHE_CAPACITY"] = "17"
+os.environ["DNNL_PRIMITIVE_CACHE_CAPACITY"] = "23"
+os.environ["UNRELATED_ENTRYPOINT_TEST"] = "keep"
 events = []
 entrypoint.configure_logging = lambda: None
-entrypoint.disable_transparent_huge_pages = lambda: events.append("policy")
+entrypoint.disable_transparent_huge_pages = lambda: events.append("thp")
+original_cache_policy = entrypoint.configure_cpu_primitive_cache
+def cache_policy():
+    original_cache_policy()
+    assert os.environ["ONEDNN_PRIMITIVE_CACHE_CAPACITY"] == "0"
+    assert os.environ["DNNL_PRIMITIVE_CACHE_CAPACITY"] == "0"
+    assert os.environ["UNRELATED_ENTRYPOINT_TEST"] == "keep"
+    events.append("cache")
+entrypoint.configure_cpu_primitive_cache = cache_policy
 class Application(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     def find_spec(self, fullname, path, target=None):
         if fullname == "hoast.llm_cli":
-            assert events == ["policy"]
+            assert events == ["thp", "cache"]
             events.append("import")
             return importlib.util.spec_from_loader(fullname, self)
     def create_module(self, spec):
@@ -112,7 +157,7 @@ class Application(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         module.main = lambda: events.append("run")
 sys.meta_path.insert(0, Application())
 entrypoint.main()
-assert events == ["policy", "import", "run"]
+assert events == ["thp", "cache", "import", "run"]
 """
     result = subprocess.run(
         [sys.executable, "-c", script], capture_output=True, text=True, check=False
