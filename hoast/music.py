@@ -1486,8 +1486,13 @@ class MusicClient:
     ) -> JsonValue:
         """Play one track first, then append recommendations without replaying it.
 
-        The single-track replace disables shuffle. Repeat must be turned off
-        while the queue is finite, before dynamic mode locks that setting. Radio
+        A retained active queue is explicitly stopped after rechecking its owner
+        route, including paused/idle states that can hold a provider stream. This
+        gives MA's stop path a chance to release it before loading another track;
+        acknowledgement is not a guaranteed provider-release barrier. Unowned or
+        inactive sources are not stopped. The single-track replace disables
+        shuffle. Repeat must be turned off while the queue is finite, before
+        dynamic mode locks that setting. Radio
         ADD preserves the current/buffered track; combining finite and radio URIs
         in one replace would let MA choose a recommendation first. Follow-on
         setup and observation failures retain the already-dispatched song and
@@ -1510,6 +1515,20 @@ class MusicClient:
         """
         uri = _text(seed["uri"])
         radio_uri = f"radio_playlist://playlist/{uri}"
+        if queue.active and player.active_source == queue.queue_id:
+            owner = self._effective(selected_player_id)
+            if (
+                owner.player_id != player.player_id
+                or owner.active_source != queue.queue_id
+            ):
+                raise MusicAssistantError(
+                    "Playback route changed before song replacement"
+                )
+            _LOGGER.info(
+                "Music song-first status=stopping_previous_queue queue_id=%s",
+                self._redact(queue.queue_id),
+            )
+            self._request("player_queues/stop", queue_id=queue.queue_id)
         self._request(
             "player_queues/play_media",
             queue_id=queue.queue_id,

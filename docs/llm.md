@@ -372,7 +372,16 @@ stale. The spoken result reports the current song only when an immediate
 observation verifies the player, queue, and new item against a fetched track;
 otherwise it reports only the request.
 
-A song-title request replaces the queue with the selected track URI and
+A song-title request explicitly stops the selected output's retained active queue
+before replacement when its observed source matches that queue. It re-resolves
+the effective owner/group route immediately before stopping, and fails if that
+route changed. This includes paused or idle retained queues that can still hold
+a Spotify stream. Inactive queues, unrelated sources, and a missing source do not
+trigger this preparatory stop. A stop failure prevents the new playback command;
+there is no generic HTTP-error retry or provider-wide stop. The stop response
+does not itself prove that all provider teardown completed.
+
+The request then replaces the queue with the selected track URI and
 `shuffle=False`, turns repeat off while the queue is finite, then adds the
 track-seeded radio playlist using a separate `option='add'` command. Music
 Assistant preserves the playing/buffered song when adding that dynamic source;

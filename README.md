@@ -156,6 +156,9 @@ constraints: selection combines normalized text similarity with provider ranking
 and tries swapped title/artist query order when needed. It accepts approximate
 results without a minimum score, so a different recording can be selected if the
 catalog has no close match. Empty or unavailable results leave playback unchanged.
+Before replacing a retained active Music Assistant queue, the assistant explicitly
+stops that queue to release its previous stream. It rechecks the selected output's
+route and does not use this stop for unrelated or inactive sources.
 Say “play some music” or “play my Spotify daylist” to request a fresh daylist
 snapshot; standalone “play” resumes instead.
 “Stop” uses Music Assistant's pause control, which can stop sources that cannot

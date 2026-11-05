@@ -1853,15 +1853,223 @@ def test_song_postread_uncertainty_never_claims_playing_or_retries(
     assert not client.replies
 
 
-def test_song_initial_dispatch_failure_propagates_without_follow_on() -> None:
-    """A rejected initial song request never triggers recommendation setup or retries."""
-    client = FixtureClient([
-        ("players/all", [player()]),
+@pytest.mark.parametrize("state", ["playing", "paused", "idle"])
+@pytest.mark.parametrize("grouped", [False, True])
+def test_song_stops_owned_active_queue_before_replace(
+    state: str, grouped: bool,
+) -> None:
+    """Stop the retained owned queue once before song dispatch in every player state.
+
+    Args:
+        state:
+            Retained-source state, including paused and idle producers.
+
+        grouped:
+            Whether the configured member resolves to a distinct group owner.
+
+    """
+    owner_id = "group" if grouped else "speaker"
+    owner = player(player_id=owner_id, state=state, source=owner_id)
+    selected = player(active_group=owner_id) if grouped else owner
+    active = queue(owner_id, active=True, state=state)
+    replies: list[tuple[str, JsonValue]] = [
+        ("players/all", [selected]),
         ("music/search", {"tracks": [track()]}),
-        ("players/get", player()),
-        ("player_queues/get_active_queue", queue()),
-        ("player_queues/play_media", None),
+        ("players/get", selected),
+    ]
+    if grouped:
+        replies.append(("players/get", owner))
+    replies.extend([
+        ("player_queues/get_active_queue", active),
+        ("players/get", selected),
     ])
+    if grouped:
+        replies.append(("players/get", owner))
+    replies.extend([
+        ("player_queues/stop", None),
+        ("player_queues/play_media", None),
+        ("player_queues/repeat", None),
+        ("player_queues/play_media", None),
+        ("player_queues/get", active),
+        ("players/get", selected),
+    ])
+    if grouped:
+        replies.append(("players/get", owner))
+    client = FixtureClient(replies)
+
+    result = result_object(client.play_music("Song", "Artist"))
+
+    assert result["status"] == "started"
+    assert result["player_id"] == owner_id
+    assert result["queue_id"] == owner_id
+    assert [request for request in client.requests if request[0] in {
+        "player_queues/stop", "player_queues/play_media", "player_queues/repeat",
+    }] == [
+        ("player_queues/stop", {"queue_id": owner_id}),
+        ("player_queues/play_media", {
+            "queue_id": owner_id, "media": "spotify://track/1",
+            "option": "replace", "shuffle": False,
+        }),
+        ("player_queues/repeat", {"queue_id": owner_id, "repeat_mode": "off"}),
+        ("player_queues/play_media", {
+            "queue_id": owner_id,
+            "media": "radio_playlist://playlist/spotify://track/1", "option": "add",
+        }),
+    ]
+    assert all(command != "players/cmd/stop" for command, _ in client.requests)
+    assert not client.replies
+
+
+@pytest.mark.parametrize("state", ["playing", "paused", "idle"])
+@pytest.mark.parametrize("ownership", ["source_none", "inactive", "foreign_source"])
+def test_song_skips_stop_without_active_owned_source(
+    state: str, ownership: str,
+) -> None:
+    """Unproven source ownership adds neither a stop nor a pre-stop player read.
+
+    Args:
+        state:
+            Player state, which cannot establish queue source ownership.
+
+        ownership:
+            Missing source, inactive queue, or another source retained by the player.
+
+    """
+    source = None if ownership == "source_none" else (
+        "external" if ownership == "foreign_source" else "speaker"
+    )
+    current = player(state=state, source=source)
+    active = queue("speaker", active=ownership != "inactive", state=state)
+    client = FixtureClient([
+        ("players/all", [current]),
+        ("music/search", {"tracks": [track()]}),
+        ("players/get", current),
+        ("player_queues/get_active_queue", active),
+        ("player_queues/play_media", None),
+        ("player_queues/repeat", None),
+        ("player_queues/play_media", None),
+        ("player_queues/get", active),
+        ("players/get", current),
+    ])
+
+    result = result_object(client.play_music("Song", "Artist"))
+
+    assert result["status"] == "started"
+    assert [command for command, _ in client.requests] == [
+        "players/all", "music/search", "players/get", "player_queues/get_active_queue",
+        "player_queues/play_media", "player_queues/repeat", "player_queues/play_media",
+        "player_queues/get", "players/get",
+    ]
+    assert client.requests[4][1] == {
+        "queue_id": "speaker", "media": "spotify://track/1",
+        "option": "replace", "shuffle": False,
+    }
+    assert not client.replies
+
+
+@pytest.mark.parametrize("changed_route", ["source", "owner"])
+def test_song_route_drift_prevents_stop_and_dispatch(changed_route: str) -> None:
+    """Reject a changed effective owner or source before any playback mutation.
+
+    Args:
+        changed_route:
+            Whether the group owner or its retained source changes before stop.
+
+    """
+    member = player(active_group="group")
+    owner = player(player_id="group", source="group")
+    refreshed_member = player(
+        active_group="other-group" if changed_route == "owner" else "group",
+    )
+    refreshed_owner = player(
+        player_id="other-group" if changed_route == "owner" else "group",
+        source="group" if changed_route == "owner" else "external",
+    )
+    client = FixtureClient([
+        ("players/all", [member]),
+        ("music/search", {"tracks": [track()]}),
+        ("players/get", member),
+        ("players/get", owner),
+        ("player_queues/get_active_queue", queue("group", active=True)),
+        ("players/get", refreshed_member),
+        ("players/get", refreshed_owner),
+    ])
+
+    with pytest.raises(MusicAssistantError):
+        client.play_music("Song", "Artist")
+
+    assert [command for command, _ in client.requests] == [
+        "players/all", "music/search", "players/get", "players/get",
+        "player_queues/get_active_queue", "players/get", "players/get",
+    ]
+    assert not client.replies
+
+
+def test_song_stop_failure_prevents_dispatch_and_follow_on() -> None:
+    """A failed owned-queue stop propagates without play, recommendations, or retry."""
+    current = player(source="speaker")
+    client = FixtureClient([
+        ("players/all", [current]),
+        ("music/search", {"tracks": [track()]}),
+        ("players/get", current),
+        ("player_queues/get_active_queue", queue("speaker", active=True)),
+        ("players/get", current),
+        ("player_queues/stop", None),
+    ])
+    request = client._request
+
+    def fail_stop(command: str, **args: JsonValue) -> JsonValue:
+        """Record the scripted stop before raising its transport failure.
+
+        Args:
+            command:
+                Expected Music Assistant RPC name.
+
+            **args:
+                Exact request arguments retained by the fixture client.
+
+        """
+        response = request(command, **args)
+        if command == "player_queues/stop":
+            raise MusicAssistantError("queue stop unavailable")
+        return response
+
+    with (
+        patch.object(client, "_request", side_effect=fail_stop),
+        pytest.raises(MusicAssistantError, match="queue stop unavailable"),
+    ):
+        client.play_music("Song", "Artist")
+
+    assert client.requests[-1] == ("player_queues/stop", {"queue_id": "speaker"})
+    assert [command for command, _ in client.requests if command.startswith(
+        "player_queues/",
+    )] == ["player_queues/get_active_queue", "player_queues/stop"]
+    assert not client.replies
+
+
+@pytest.mark.parametrize("owned", [False, True])
+def test_song_initial_dispatch_failure_propagates_without_follow_on(owned: bool) -> None:
+    """A rejected song request never triggers recommendations, retries, or rollback.
+
+    Args:
+        owned:
+            Whether an owned active queue must first be stopped successfully.
+
+    """
+    current = player(source="group-queue" if owned else "spotify")
+    replies: list[tuple[str, JsonValue]] = [
+        ("players/all", [current]),
+        ("music/search", {"tracks": [track()]}),
+        ("players/get", current),
+        ("player_queues/get_active_queue", queue(active=owned)),
+    ]
+    if owned:
+        replies.extend([
+            ("players/get", current),
+            ("player_queues/stop", None),
+        ])
+    replies.append(("player_queues/play_media", None))
+    client = FixtureClient(replies)
     request = client._request
 
     def fail_start(command: str, **args: JsonValue) -> JsonValue:
@@ -1889,6 +2097,9 @@ def test_song_initial_dispatch_failure_propagates_without_follow_on() -> None:
         "player_queues/play_media",
         {"queue_id": "group-queue", "media": "spotify://track/1", "option": "replace", "shuffle": False},
     )
+    assert [command for command, _ in client.requests if command in {
+        "player_queues/stop", "player_queues/play_media", "player_queues/repeat",
+    }] == (["player_queues/stop"] if owned else []) + ["player_queues/play_media"]
     assert not client.replies
 
 
@@ -1977,7 +2188,7 @@ def test_artist_only_fuzzy_dynamic_mix(title: str) -> None:
             Absent or whitespace-only song title that retains artist-radio semantics.
 
     """
-    current = player()
+    current = player(source="group-queue")
     client = FixtureClient(
         [
             ("players/all", [current]),
@@ -1999,7 +2210,7 @@ def test_artist_only_fuzzy_dynamic_mix(title: str) -> None:
                 },
             ),
             ("players/get", current),
-            ("player_queues/get_active_queue", queue()),
+            ("player_queues/get_active_queue", queue(active=True)),
             ("player_queues/play_media", None),
             ("player_queues/get", queue()),
             ("players/get", current),
