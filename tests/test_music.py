@@ -1241,45 +1241,48 @@ def test_read_only_players_and_nullable_status_queue() -> None:
 
 
 @pytest.mark.parametrize(
-    "results,expected",
+    "results",
     [
-        ([], "not_found"),
-        ([track(name="Different")], "not_found"),
-        ([track(artist="Other")], "not_found"),
-        ([track(available=False)], "not_found"),
-        ([track(provider_mappings=[{"available": False}])], "not_found"),
+        [],
+        [track(available=False)],
+        [track(is_playable=False)],
+        [track(provider_mappings=[{"available": False}])],
     ],
 )
-def test_search_constraints_and_availability(
-    results: list[JsonValue], expected: str
+def test_empty_or_unavailable_searches_never_start_music(
+    results: list[JsonValue],
 ) -> None:
-    """Mismatches and unavailable search results never replace existing playback.
+    """Search both orientations without replacing playback when neither is playable.
 
     Args:
         results:
-            Bounded provider search results.
-
-        expected:
-            Not-found or clarification result.
+            Empty results or tracks that fail one availability condition.
 
     """
     client = FixtureClient(
-        [("players/all", [player()]), ("music/search", {"tracks": results})]
+        [
+            ("players/all", [player()]),
+            ("music/search", {"tracks": results}),
+            ("music/search", {"tracks": results}),
+        ]
     )
-    assert result_object(client.play_music("Song", "Artist"))["status"] == expected
-    assert client.requests[1] == (
-        "music/search",
-        {"search_query": "Artist - Song", "media_types": ["track"], "limit": 25},
-    )
+    assert result_object(client.play_music("Song", "Artist"))["status"] == "not_found"
+    assert client.requests[1:] == [
+        (
+            "music/search",
+            {"search_query": query, "media_types": ["track"], "limit": 25},
+        )
+        for query in ("Artist - Song", "Song - Artist")
+    ]
     assert not client.replies
 
 
 @pytest.mark.parametrize("first_available", [True, False])
 @pytest.mark.parametrize("artist", ["", " \t"])
-def test_title_only_uses_first_available_exact_match(
+def test_title_only_ranks_similarity_before_provider_order(
     first_available: bool, artist: str
 ) -> None:
-    """Use provider-ranked exact Chinese titles rather than asking about every cover.
+    """Prefer a closer Chinese title while retaining provider order among covers.
 
     Args:
         first_available:
@@ -1351,6 +1354,7 @@ def test_versions_use_first_available_ranked_match() -> None:
         [
             ("players/all", [player()]),
             ("music/search", {"tracks": versions}),
+            ("music/search", {"tracks": []}),
             ("players/get", player()),
             ("player_queues/get_active_queue", queue()),
             ("player_queues/play_media", None),
@@ -1362,13 +1366,13 @@ def test_versions_use_first_available_ranked_match() -> None:
     assert result["status"] == "started"
     assert result_object(result["seed"])["version"] == "Live"
     assert (
-        client.requests[4][1]["media"] == "radio_playlist://playlist/spotify://track/1"
+        client.requests[5][1]["media"] == "radio_playlist://playlist/spotify://track/1"
     )
     assert not client.replies
 
 
-def test_artist_constraint_preserves_full_artist_set_ambiguity() -> None:
-    """A shared requested artist does not collapse recordings with different collaborators."""
+def test_collaborator_sets_remain_candidates_without_ambiguity_refusal() -> None:
+    """Play the highest-ranked recording even when another adds a collaborator."""
     client = FixtureClient(
         [
             ("players/all", [player()]),
@@ -1387,29 +1391,57 @@ def test_artist_constraint_preserves_full_artist_set_ambiguity() -> None:
                     ]
                 },
             ),
-        ]
-    )
-    assert result_object(client.play_music("Song", "Artist"))["status"] == "ambiguous"
-    assert not client.replies
-
-
-def test_mismatch_returns_unselected_choices() -> None:
-    """Near matches remain suggestions and never authorize replacing playback."""
-    client = FixtureClient(
-        [
-            ("players/all", [player()]),
-            ("music/search", {"tracks": [track(name="Different song")]}),
+            ("players/get", player()),
+            ("player_queues/get_active_queue", queue()),
+            ("player_queues/play_media", None),
+            ("player_queues/get", queue()),
+            ("players/get", player()),
         ]
     )
     result = result_object(client.play_music("Song", "Artist"))
-    assert result["status"] == "not_found"
-    assert result["choices"] == [
-        {
-            "title": "Different song",
-            "artists": ["Artist"],
-            "uri": "spotify://track/1",
-        }
-    ]
+    assert result["status"] == "started"
+    assert result_object(result["seed"])["version"] == "Live"
+    assert (
+        client.requests[4][1]["media"] == "radio_playlist://playlist/spotify://track/1"
+    )
+    assert not client.replies
+
+
+@pytest.mark.parametrize(
+    "name,artist", [("Different song", "Artist"), ("零", "甲")]
+)
+def test_approximate_or_zero_similarity_fallback_starts_music(
+    name: str, artist: str
+) -> None:
+    """A playable fallback starts an Endless Mix even when neither label overlaps.
+
+    Args:
+        name:
+            Approximate title or a title with zero normalized similarity.
+
+        artist:
+            Exact artist or an artist with zero normalized similarity.
+
+    """
+    client = FixtureClient(
+        [
+            ("players/all", [player()]),
+            ("music/search", {"tracks": [track(name=name, artist=artist)]}),
+            ("music/search", {"tracks": []}),
+            ("players/get", player()),
+            ("player_queues/get_active_queue", queue()),
+            ("player_queues/play_media", None),
+            ("player_queues/get", queue()),
+            ("players/get", player()),
+        ]
+    )
+    result = result_object(client.play_music("Song", "Artist"))
+    assert result["status"] == "started"
+    assert result_object(result["seed"])["title"] == name
+    assert result_object(result["seed"])["artists"] == [artist]
+    assert (
+        client.requests[5][1]["media"] == "radio_playlist://playlist/spotify://track/1"
+    )
     assert not client.replies
 
 
@@ -1442,6 +1474,7 @@ def test_explicit_dynamic_mix_and_provider_duplicates(
                 ]
             },
         ),
+        ("music/search", {"tracks": []}),
         ("players/get", selected),
         ("player_queues/get_active_queue", None if external else active),
     ]
@@ -1615,8 +1648,8 @@ def test_prompt_context_uses_effective_observation(state: str) -> None:
     assert not client.replies
 
 
-def test_artist_only_dynamic_mix() -> None:
-    """Artist-only requests search artists and use their URI as the Endless Mix seed."""
+def test_artist_only_fuzzy_dynamic_mix() -> None:
+    """Artist-only typo requests use the closest artist URI as their mix seed."""
     current = player()
     client = FixtureClient(
         [
@@ -1625,6 +1658,11 @@ def test_artist_only_dynamic_mix() -> None:
                 "music/search",
                 {
                     "artists": [
+                        {
+                            "name": "Different",
+                            "uri": "spotify://artist/other",
+                            "available": True,
+                        },
                         {
                             "name": "Artist",
                             "uri": "spotify://artist/1",
@@ -1640,11 +1678,17 @@ def test_artist_only_dynamic_mix() -> None:
             ("players/get", current),
         ]
     )
-    assert result_object(client.play_music(artist="Artist"))["status"] == "started"
-    assert client.requests[1][1]["media_types"] == ["artist"]
+    result = result_object(client.play_music(artist="Artst"))
+    assert result["status"] == "started"
+    assert result_object(result["seed"])["artists"] == ["Artist"]
+    assert client.requests[1] == (
+        "music/search",
+        {"search_query": "Artst", "media_types": ["artist"], "limit": 25},
+    )
     assert (
         client.requests[4][1]["media"] == "radio_playlist://playlist/spotify://artist/1"
     )
+    assert not client.replies
 
 
 def test_prior_dynamic_mix_does_not_confirm_new_seed() -> None:
@@ -1672,24 +1716,379 @@ def test_prior_dynamic_mix_does_not_confirm_new_seed() -> None:
     assert result_object(client.play_music("Song"))["confirmation"] == "requested"
 
 
-def test_track_mapping_resolves_artist_before_playback() -> None:
-    """A title-only mapping must be resolved; a mismatched artist cannot be ignored."""
+def test_track_mapping_resolves_metadata_before_fuzzy_ranking() -> None:
+    """Resolve approximate title mappings and rank their complete artist metadata."""
     client = FixtureClient(
         [
-            ("players/all", [player()]),
             (
                 "music/search",
                 {
                     "tracks": [
-                        {"name": "Song", "uri": "spotify://track/1"},
+                        {"name": "Snog", "uri": "spotify://track/1"},
                     ]
                 },
             ),
-            ("music/item_by_uri", track(artist="Other")),
+            ("music/item_by_uri", track(name="Song", artist="Other")),
+            ("music/search", {"tracks": []}),
         ]
     )
-    assert result_object(client.play_music("Song", "Artist"))["status"] == "not_found"
-    assert client.requests[-1] == ("music/item_by_uri", {"uri": "spotify://track/1"})
+    candidates, _ = client._candidates("Song", "Artist")
+    assert len(candidates) == 1
+    assert candidates[0]["title"] == "Song"
+    assert candidates[0]["artists"] == ["Other"]
+    assert client.requests[1] == ("music/item_by_uri", {"uri": "spotify://track/1"})
+    assert not client.replies
+
+
+def test_typo_candidates_rank_all_available_results() -> None:
+    """Rank approximate labels using the best artist while retaining weak fallbacks."""
+    client = FixtureClient(
+        [
+            (
+                "music/search",
+                {
+                    "tracks": [
+                        track("Unrelated", "Nobody", "spotify://track/weak"),
+                        track(
+                            "Ｓｏｎｇ！",
+                            uri="spotify://track/close",
+                            artists=[{"name": "Guest"}, {"name": "ARTIST"}],
+                        ),
+                        track("Sung", "Artst", "spotify://track/approximate"),
+                        track("Song", "Artist", available=False),
+                    ]
+                },
+            ),
+            ("music/search", {"tracks": []}),
+        ]
+    )
+    candidates, _ = client._candidates("Snog", "Artst")
+    assert [candidate["uri"] for candidate in candidates] == [
+        "spotify://track/close",
+        "spotify://track/approximate",
+        "spotify://track/weak",
+    ]
+    assert not client.replies
+
+
+def test_reverse_query_can_beat_a_lower_ranked_primary_perfect_fit() -> None:
+    """A perfect later primary match cannot hide a score-one reverse result."""
+    client = FixtureClient(
+        [
+            (
+                "music/search",
+                {
+                    "tracks": [
+                        track("Alph", "Bet", "spotify://track/approximate"),
+                        track("Alpha", "Beta", "spotify://track/exact"),
+                    ]
+                },
+            ),
+            (
+                "music/search",
+                {"tracks": [track("Alpha", "Beta", "spotify://track/reverse")]},
+            ),
+        ]
+    )
+    candidates, _ = client._candidates("Alpha", "Beta")
+    assert [candidate["uri"] for candidate in candidates] == [
+        "spotify://track/reverse",
+        "spotify://track/approximate",
+    ]
+    assert [args["search_query"] for _, args in client.requests] == [
+        "Beta - Alpha",
+        "Alpha - Beta",
+    ]
+    assert not client.replies
+
+
+@pytest.mark.parametrize("mode", ["combined", "title", "artist"])
+def test_field_count_changes_similarity_and_provider_rank_weights(mode: str) -> None:
+    """Single-field similarity outweighs rank more strongly than combined similarity.
+
+    Args:
+        mode:
+            Combined labels, title-only labels, or artist-only labels to rank.
+
+    """
+    values: list[JsonValue] = (
+        [
+            {"name": "abcd", "uri": "spotify://artist/approximate", "available": True},
+            {"name": "abcdef", "uri": "spotify://artist/exact", "available": True},
+        ]
+        if mode == "artist"
+        else [
+            track("abcd", "uvwx", "spotify://track/approximate"),
+            track("abcdef", "uvwxyz", "spotify://track/exact"),
+        ]
+    )
+    key = "artists" if mode == "artist" else "tracks"
+    replies: list[tuple[str, JsonValue]] = [("music/search", {key: values})]
+    if mode == "combined":
+        replies.append(("music/search", {"tracks": []}))
+    client = FixtureClient(replies)
+    title = "" if mode == "artist" else "abcdef"
+    artist = "uvwxyz" if mode == "combined" else "abcdef" if mode == "artist" else ""
+    candidates, _ = client._candidates(title, artist)
+    suffixes = (
+        ("approximate", "exact") if mode == "combined" else ("exact", "approximate")
+    )
+    kind = "artist" if mode == "artist" else "track"
+    assert [candidate["uri"] for candidate in candidates] == [
+        f"spotify://{kind}/{suffix}" for suffix in suffixes
+    ]
+    assert not client.replies
+
+
+def test_chinese_transliteration_respects_provider_rank() -> None:
+    """Prefer the top-ranked traditional-title JJ Lin result to a later cover."""
+    client = FixtureClient(
+        [
+            (
+                "music/search",
+                {
+                    "tracks": [
+                        track("當你", "JJ Lin", "spotify://track/jj"),
+                        track("Unknown", "Nobody", "spotify://track/unrelated"),
+                        track("当你", "Cover Singer", "spotify://track/cover"),
+                    ]
+                },
+            ),
+            ("music/search", {"tracks": []}),
+        ]
+    )
+    candidates, _ = client._candidates("当你", "林俊杰")
+    assert [candidate["uri"] for candidate in candidates] == [
+        "spotify://track/jj",
+        "spotify://track/cover",
+        "spotify://track/unrelated",
+    ]
+    assert [args["search_query"] for _, args in client.requests] == [
+        "林俊杰 - 当你",
+        "当你 - 林俊杰",
+    ]
+    assert not client.replies
+
+
+@pytest.mark.parametrize("swapped", [False, True])
+def test_playable_perfect_fit_suppresses_reverse_query(swapped: bool) -> None:
+    """A normalized perfect fit in either field orientation needs one search.
+
+    Args:
+        swapped:
+            Whether the request reverses the catalog title and artist labels.
+
+    """
+    client = FixtureClient([("music/search", {"tracks": [track()]})])
+    title, artist = ("ＡＲＴＩＳＴ！", "song") if swapped else ("ＳＯＮＧ！", "artist")
+    candidates, _ = client._candidates(title, artist)
+    assert candidates[0]["uri"] == "spotify://track/1"
+    assert len(client.requests) == 1
+    assert not client.replies
+
+
+@pytest.mark.parametrize("primary", [[], [track("Distant", "Nobody")]])
+@pytest.mark.parametrize("swapped", [False, True])
+def test_reverse_query_supplies_better_or_only_candidate(
+    primary: list[JsonValue], swapped: bool
+) -> None:
+    """Merge a better reverse result even for swapped inputs or an empty primary.
+
+    Args:
+        primary:
+            Empty original results or an available but weak match.
+
+        swapped:
+            Whether the user's title and artist fields are reversed.
+
+    """
+    client = FixtureClient(
+        [
+            ("music/search", {"tracks": primary}),
+            ("music/search", {"tracks": [track(uri="spotify://track/reverse")]}),
+        ]
+    )
+    title, artist = ("Artist", "Song") if swapped else ("Song", "Artist")
+    candidates, _ = client._candidates(title, artist)
+    assert candidates[0]["uri"] == "spotify://track/reverse"
+    assert len(candidates) == len(primary) + 1
+    assert [args["search_query"] for _, args in client.requests] == [
+        f"{artist} - {title}",
+        f"{title} - {artist}",
+    ]
+    assert not client.replies
+
+
+@pytest.mark.parametrize(
+    "title,artist,kind",
+    [("ＳＯＮＧ！", "song", "track"), ("Song", "", "track"), ("", "Artist", "artist")],
+)
+def test_single_or_same_normalized_fields_do_not_reverse(
+    title: str, artist: str, kind: str
+) -> None:
+    """Do not repeat empty searches with one field or normalized-equivalent fields.
+
+    Args:
+        title:
+            Requested title, possibly omitted.
+
+        artist:
+            Requested artist, possibly omitted or normalized equal to the title.
+
+        kind:
+            Expected Music Assistant media search category.
+
+    """
+    client = FixtureClient([("music/search", {f"{kind}s": []})])
+    candidates, _ = client._candidates(title, artist)
+    assert not candidates
+    assert client.requests == [
+        (
+            "music/search",
+            {
+                "search_query": (
+                    f"{artist} - {title}" if title and artist else title or artist
+                ),
+                "media_types": [kind],
+                "limit": 25,
+            },
+        )
+    ]
+    assert not client.replies
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"available": False},
+        {"is_playable": False},
+        {"provider_mappings": [{"available": False}]},
+    ],
+)
+def test_unavailable_perfect_fit_does_not_suppress_reverse(
+    overrides: dict[str, JsonValue],
+) -> None:
+    """An unavailable exact primary cannot hide a playable reverse result.
+
+    Args:
+        overrides:
+            A top-level or provider-level availability condition that fails.
+
+    """
+    client = FixtureClient(
+        [
+            ("music/search", {"tracks": [{**track(), **overrides}]}),
+            ("music/search", {"tracks": [track(uri="spotify://track/playable")]}),
+        ]
+    )
+    candidates, _ = client._candidates("Song", "Artist")
+    assert [candidate["uri"] for candidate in candidates] == [
+        "spotify://track/playable"
+    ]
+    assert not client.replies
+
+
+def test_score_ties_keep_original_query_and_provider_order() -> None:
+    """Equal combined scores preserve original query order and provider positions."""
+    client = FixtureClient(
+        [
+            (
+                "music/search",
+                {
+                    "tracks": [
+                        track("zz", "yy", "spotify://track/original"),
+                        track("accc", "bddd", "spotify://track/later"),
+                    ]
+                },
+            ),
+            (
+                "music/search",
+                {"tracks": [track("xx", "ww", "spotify://track/reverse")]},
+            ),
+        ]
+    )
+    candidates, _ = client._candidates("aa", "bb")
+    assert [candidate["uri"] for candidate in candidates] == [
+        "spotify://track/original",
+        "spotify://track/later",
+        "spotify://track/reverse",
+    ]
+    assert not client.replies
+
+
+def test_duplicate_versions_keep_best_score_across_queries() -> None:
+    """Keep a better reverse-query version and distinct complete artist sets."""
+    client = FixtureClient(
+        [
+            (
+                "music/search",
+                {
+                    "tracks": [
+                        track("Other", "Nobody", "spotify://track/other"),
+                        track("Snog", "Artst", "spotify://track/live", version="Live"),
+                    ]
+                },
+            ),
+            (
+                "music/search",
+                {
+                    "tracks": [
+                        track(
+                            "ＳＮＯＧ！",
+                            "ARTST",
+                            "spotify://track/remaster",
+                            version="Remastered",
+                        ),
+                        track(
+                            "Snog",
+                            uri="spotify://track/duet",
+                            artists=[{"name": "Artst"}, {"name": "Guest"}],
+                        ),
+                    ]
+                },
+            ),
+        ]
+    )
+    candidates, _ = client._candidates("Song", "Artist")
+    assert [candidate["uri"] for candidate in candidates] == [
+        "spotify://track/remaster",
+        "spotify://track/duet",
+        "spotify://track/other",
+    ]
+    assert candidates[0]["version"] == "Remastered"
+    assert not client.replies
+
+
+@pytest.mark.parametrize(
+    "resolved",
+    [
+        track("Completely different", uri="spotify://track/wrong"),
+        track("Completely different", artists=[]),
+        track("Completely different", artists=None),
+        track("Completely different", version=None),
+    ],
+)
+def test_approximate_mapping_still_validates_identity_and_metadata(
+    resolved: JsonValue,
+) -> None:
+    """Fuzzy matching cannot bypass mapping URI identity or required metadata checks.
+
+    Args:
+        resolved:
+            Invalid complete item returned for an approximate search mapping.
+
+    """
+    client = FixtureClient(
+        [
+            (
+                "music/search",
+                {"tracks": [{"name": "Snog", "uri": "spotify://track/1"}]},
+            ),
+            ("music/item_by_uri", resolved),
+        ]
+    )
+    with pytest.raises(MusicAssistantError):
+        client._candidates("Song", "Artist")
     assert not client.replies
 
 
@@ -2000,7 +2399,7 @@ def test_tool_and_direct_outcomes_are_logged(caplog: pytest.LogCaptureFixture) -
 def test_candidates_and_results_logged_without_token(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Search clarification details live in debug logs, with any echoed bearer redacted.
+    """Ranked search details live in debug logs with any echoed bearer redacted.
 
     Args:
         caplog:
@@ -2012,14 +2411,21 @@ def test_candidates_and_results_logged_without_token(
         [
             ("players/all", [player()]),
             ("music/search", {"tracks": [track(name="offline-token")]}),
+            ("music/search", {"tracks": []}),
+            ("players/get", player()),
+            ("player_queues/get_active_queue", queue()),
+            ("player_queues/play_media", None),
+            ("player_queues/get", queue()),
+            ("players/get", player()),
         ]
     )
-    assert result_object(client.play_music("Song", "Artist"))["status"] == "not_found"
-    assert "Music search matches=[] choices=" in caplog.text
+    assert result_object(client.play_music("Song", "Artist"))["status"] == "started"
+    assert "Music search" in caplog.text
+    assert "spotify://track/1" in caplog.text
     assert "play_music result=" in caplog.text
-    assert "title and artist constraints" in caplog.text
     assert "offline-token" not in caplog.text
     assert "[redacted]" in caplog.text
+    assert not client.replies
 
 
 def test_rpc_logs_only_selected_response_fields(

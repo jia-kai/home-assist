@@ -17,6 +17,7 @@ import re
 import unicodedata
 from collections.abc import Callable
 from dataclasses import replace
+from difflib import SequenceMatcher
 from http.client import HTTPException
 from traceback import TracebackException
 from typing import Any, Literal, Self
@@ -51,15 +52,17 @@ class MusicArguments(ToolArguments):
 
 
 class PlayMusicArguments(ToolArguments):
-    """Song constraints or an explicit playlist; blank arguments resume playback."""
+    """Song search hints or an explicit playlist; blank arguments resume playback."""
 
-    title: str = Field(default="", max_length=300, description="Song title, if known")
-    """Exact title constraint after Unicode, case, and whitespace normalization."""
+    title: str = Field(
+        default="", max_length=300, description="Song title search hint, not the artist"
+    )
+    """Song-title search hint used to rank available provider results."""
 
     artist: str = Field(
-        default="", max_length=300, description="Recording artist, if known"
+        default="", max_length=300, description="Recording artist search hint, if known"
     )
-    """Exact recording artist constraint; blank with a blank title selects MA player Play."""
+    """Artist search hint; blank with a blank title selects MA player Play."""
 
     playlist: Literal["", "daylist"] = Field(
         default="",
@@ -138,7 +141,7 @@ def declare_music_tools() -> list[Tool[Any]]:
         ),
         Tool(
             "play_music",
-            "For Spotify daylist use playlist='daylist'. No selection resumes existing playback; an explicit song title or artist starts an endless mix.",
+            "For Spotify daylist use playlist='daylist'. No selection resumes existing playback; a song title or artist starts an endless mix from the best available search result. For 播放林俊杰的当你 use title='当你', artist='林俊杰'.",
             PlayMusicArguments,
             declaration_only,
         ),
@@ -493,6 +496,64 @@ def _normalize(value: str) -> str:
     ).casefold()
 
 
+def _label_similarity(left: str, right: str) -> float:
+    """Return a normalized matching-subsequence ratio between zero and one.
+
+    Compare at most 300 normalized characters per label to bound quadratic work
+    on external catalog metadata. Empty normalized labels contribute zero, not
+    evidence of a match. This does not transliterate artist aliases or Chinese.
+
+    Args:
+        left:
+            Requested title or artist label.
+
+        right:
+            Catalog title or artist label.
+
+    """
+    first = _normalize(left)[:300]
+    second = _normalize(right)[:300]
+    if not first or not second:
+        return 0.0
+    return SequenceMatcher(None, first, second, autojunk=False).ratio()
+
+
+def _search_similarity(title: str, artist: str, name: str, artists: list[str]) -> float:
+    """Score labels using the better of the supplied and swapped field alignments.
+
+    Combined requests average title and best recording-artist similarity. Single
+    fields compare only their requested media label. Provider ranking separately
+    supplies relevance evidence when localized names share no characters.
+
+    Args:
+        title:
+            Song-title search hint, or blank for artist-only search.
+
+        artist:
+            Artist search hint, or blank for title-only search.
+
+        name:
+            Catalog track name, or artist name for artist-only search.
+
+        artists:
+            Nonempty recording-artist labels, or the artist-only catalog name.
+
+    """
+    if not artists:
+        raise ValueError("Search candidates must have artist labels")
+    if not title:
+        return max(_label_similarity(artist, label) for label in artists)
+    if not artist:
+        return _label_similarity(title, name)
+    direct = _label_similarity(title, name) + max(
+        _label_similarity(artist, label) for label in artists
+    )
+    swapped = _label_similarity(artist, name) + max(
+        _label_similarity(title, label) for label in artists
+    )
+    return max(direct, swapped) / 2
+
+
 def _reject_constant(value: str) -> None:
     """Reject non-JSON numeric constants accepted by Python's decoder.
 
@@ -685,7 +746,7 @@ class MusicClient:
         }:
             reason = outcome.get("reason") or {
                 "player_required": "Configure a unique available player.",
-                "not_found": "No available match satisfies the title and artist constraints.",
+                "not_found": "Search returned no available playable candidates.",
                 "ambiguous": "Matches have different recording artist sets.",
             }.get(str(status), "Existing playback cannot perform this operation.")
             _LOGGER.warning(
@@ -1164,135 +1225,151 @@ class MusicClient:
         title: str,
         artist: str,
     ) -> tuple[list[dict[str, JsonValue]], list[JsonValue]]:
-        """Return exact available matches in search order and up to eight suggestions.
+        """Rank available results without requiring an exact label match.
 
-        Search reads one bounded page and resolves matching track mappings for artist
-        checks. Suggestions can lack artist details when MA returned only a mapping.
+        Read up to 25 results per query. Distinct nonblank title/artist hints try
+        both query orders unless a playable result reaches the maximum score.
+        Score combined hints as 60% text similarity and 40% reciprocal provider
+        rank; single hints use 80% and 20%. The stronger provider prior for combined
+        hints accommodates catalog artist aliases. Evaluate either field alignment.
+        No minimum score applies. Equal scores retain first encounter order.
+        Duplicate title/full-artist sets retain their highest-scoring version.
+        Resolve track mappings for labels and availability before ranking.
 
         Args:
             title:
-                Nonblank title for track search, or empty for artist-only search.
+                Song-title hint for track search, or empty for artist-only search.
 
             artist:
-                Optional recording artist constraint or artist-only query.
+                Optional artist hint, not a mandatory name constraint.
 
         """
         kind = "track" if title else "artist"
-        query = f"{artist} - {title}" if artist and title else title or artist
-        response = _object(
-            self._request(
-                "music/search",
-                search_query=query,
-                media_types=[kind],
-                limit=_SEARCH_LIMIT,
-            )
-        )
-        values = _array(response.get("tracks" if title else "artists"))
-        if len(values) > _SEARCH_LIMIT:
-            raise MusicAssistantError(
-                "Music Assistant exceeded the requested search limit"
-            )
-        matches: dict[tuple[str, tuple[str, ...]], dict[str, JsonValue]] = {}
+        queries = [f"{artist} - {title}" if artist and title else title or artist]
+        combined = bool(title and artist)
+        if combined and _normalize(title) != _normalize(artist):
+            queries.append(f"{title} - {artist}")
+        matches: dict[
+            tuple[str, tuple[str, ...]], tuple[float, dict[str, JsonValue]]
+        ] = {}
         choices: list[JsonValue] = []
-        for value in values:
-            item = _object(value)
-            name = _text(item.get("name"))
-            uri = _text(item.get("uri"))
-            preview: dict[str, JsonValue] = {
-                "title": name if title else "",
-                "uri": uri,
-                "artists": [
-                    _text(_object(entry).get("name"))
-                    for entry in _array(item.get("artists", []))
-                ]
-                if title
-                else [name],
-            }
-            if len(choices) < 8:
-                choices.append(preview)
-            if _normalize(name) != _normalize(title or artist):
-                continue
-            if title and "artists" not in item:
-                item = _object(self._request("music/item_by_uri", uri=uri))
-                name = _text(item.get("name"))
-                if _normalize(name) != _normalize(title):
-                    continue
-                if _text(item.get("uri")) != uri:
-                    raise MusicAssistantError(
-                        "Music Assistant resolved a different media URI"
-                    )
-            names = (
-                [
-                    _text(_object(entry).get("name"))
-                    for entry in _array(item.get("artists"))
-                ]
-                if title
-                else [name]
-            )
-            if title and not names:
-                raise MusicAssistantError(
-                    "Music Assistant track has no recording artists"
+        resolved: dict[str, dict[str, JsonValue]] = {}
+        maximum_score = False
+        query_count = 0
+        for query in queries:
+            response = _object(
+                self._request(
+                    "music/search",
+                    search_query=query,
+                    media_types=[kind],
+                    limit=_SEARCH_LIMIT,
                 )
-            preview["artists"] = list[JsonValue](names)
-            if artist and _normalize(artist) not in {
-                _normalize(name) for name in names
-            }:
-                continue
-            if not _boolean(item.get("available", True)) or not _boolean(
-                item.get("is_playable", True)
-            ):
-                continue
-            if "provider_mappings" in item and not any(
-                _boolean(_object(mapping).get("available", True))
-                for mapping in _array(item["provider_mappings"])
-            ):
-                continue
-            version = item.get("version", "")
-            if not isinstance(version, str):
-                raise MusicAssistantError("Music Assistant returned an invalid version")
-            key = (
-                _normalize(name),
-                tuple(sorted({_normalize(n) for n in names})),
             )
-            matches.setdefault(
-                key,
-                {
+            query_count += 1
+            values = _array(response.get("tracks" if title else "artists"))
+            if len(values) > _SEARCH_LIMIT:
+                raise MusicAssistantError(
+                    "Music Assistant exceeded the requested search limit"
+                )
+            for rank, value in enumerate(values):
+                item = _object(value)
+                name = _text(item.get("name"))
+                uri = _text(item.get("uri"))
+                if title and "artists" not in item:
+                    if uri not in resolved:
+                        resolved[uri] = _object(
+                            self._request("music/item_by_uri", uri=uri)
+                        )
+                    item = resolved[uri]
+                    name = _text(item.get("name"))
+                    if _text(item.get("uri")) != uri:
+                        raise MusicAssistantError(
+                            "Music Assistant resolved a different media URI"
+                        )
+                names = (
+                    [
+                        _text(_object(entry).get("name"))
+                        for entry in _array(item.get("artists"))
+                    ]
+                    if title
+                    else [name]
+                )
+                if not names:
+                    raise MusicAssistantError(
+                        "Music Assistant track has no recording artists"
+                    )
+                preview: dict[str, JsonValue] = {
                     "title": name if title else "",
-                    "artists": list(names),
                     "uri": uri,
-                    "version": version,
-                },
-            )
-        _LOGGER.debug(
-            "Music search matches=%s choices=%s",
-            self._redact(json.dumps(list(matches.values()))),
-            self._redact(json.dumps(choices)),
+                    "artists": list[JsonValue](names),
+                }
+                if len(choices) < 8:
+                    choices.append(preview)
+                if not _boolean(item.get("available", True)) or not _boolean(
+                    item.get("is_playable", True)
+                ):
+                    continue
+                if "provider_mappings" in item and not any(
+                    _boolean(_object(mapping).get("available", True))
+                    for mapping in _array(item["provider_mappings"])
+                ):
+                    continue
+                version = item.get("version", "")
+                if not isinstance(version, str):
+                    raise MusicAssistantError(
+                        "Music Assistant returned an invalid version"
+                    )
+                similarity = _search_similarity(title, artist, name, names)
+                text_weight = 0.6 if combined else 0.8
+                score = text_weight * similarity + (1 - text_weight) / (rank + 1)
+                maximum_score = maximum_score or score == 1.0
+                key = (
+                    _normalize(name),
+                    tuple(sorted({_normalize(label) for label in names})),
+                )
+                candidate: dict[str, JsonValue] = {**preview, "version": version}
+                if key not in matches or score > matches[key][0]:
+                    matches[key] = (score, candidate)
+            if maximum_score:
+                break
+        ranked = sorted(matches.values(), key=lambda match: match[0], reverse=True)
+        candidates = [candidate for _, candidate in ranked]
+        _LOGGER.info(
+            "Music search status=%s queries=%d candidates=%d",
+            "ranked" if candidates else "not_found",
+            query_count,
+            len(candidates),
         )
-        return list(matches.values()), choices
+        _LOGGER.debug(
+            "Music search matches=%s choices=%s scores=%s",
+            self._redact(json.dumps(candidates)),
+            self._redact(json.dumps(choices)),
+            [score for score, _ in ranked],
+        )
+        return candidates, choices
 
     def play_music(
         self, title: str = "", artist: str = "", playlist: Literal["", "daylist"] = ""
     ) -> JsonValue:
         """Resume playback, start an Endless Mix, or play a Spotify daylist snapshot.
 
-        Provider duplicates and versions with identical normalized title and full
-        artist set collapse to the first available ranked result; the API has no
-        version selector. Title-only requests use the first available exact-title
-        match in MA search order, even when other artists have recordings with the
-        same title. Explicit artist constraints remain strict; different matching
-        collaborator sets require clarification. Artist-only
-        homonyms can collapse because names alone do not establish artist identity.
+        Song and artist labels are search hints, not exact constraints. Choose the
+        best available candidate using text similarity and provider order, trying
+        swapped title/artist query order when needed. There is no minimum score or
+        collaborator-set clarification. Duplicate normalized title/full-artist sets
+        collapse to their best-ranked version; the API has no version selector.
+        Artist-only homonyms can collapse because names do not establish identity.
         Queue state distinguishes requested from observed dynamic playback; the
         what_is_playing result from a fresh player readback supplies rendering.
         These observations cannot prove audible playback or endless supply.
 
         Args:
             title:
-                Song title, matched exactly after Unicode/case/whitespace normalization.
+                Song-title hint used to rank provider results without an exact match.
                 Blank with a blank artist delegates to MA player Play without search.
 
             artist:
-                Recording artist, matched exactly against a track's artists. Blank
+                Recording-artist hint used for approximate ranking. Blank
                 with a blank title lets MA restore its existing playback selection.
 
             playlist:
@@ -1315,10 +1392,10 @@ class MusicClient:
 
         Args:
             title:
-                Optional exact song title; whitespace counts as blank.
+                Optional song-title search hint; whitespace counts as blank.
 
             artist:
-                Optional exact recording artist; whitespace counts as blank.
+                Optional artist search hint; whitespace counts as blank.
 
             playlist:
                 Explicit playlist selector, mutually exclusive with song constraints.
@@ -1340,21 +1417,10 @@ class MusicClient:
                 "artist": args.artist,
                 "choices": choices,
             }
-        if len(candidates) != 1 and args.artist.strip():
-            return {
-                "status": "ambiguous",
-                "choices": list[JsonValue](candidates[:8]),
-                "count": len(candidates),
-            }
-        if len(candidates) > 1:
-            _LOGGER.info(
-                "Music title-only selection status=ranked_match candidates=%d",
-                len(candidates),
-            )
-            _LOGGER.debug(
-                "Music title-only selected=%s",
-                self._redact(json.dumps(candidates[0])),
-            )
+        _LOGGER.info(
+            "Music selection status=ranked_match candidates=%d", len(candidates)
+        )
+        _LOGGER.debug("Music selected=%s", self._redact(json.dumps(candidates[0])))
         player = self._effective(selected.player_id)
         value = self._request(
             "player_queues/get_active_queue", player_id=player.player_id
