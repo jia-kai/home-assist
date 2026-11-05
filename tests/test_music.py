@@ -1083,7 +1083,16 @@ def test_start_implicitly_uses_query_result(new_request: bool) -> None:
 
     """
     before = player(state="paused")
-    after = player(current_media={"title": "Snapshot title", "artist": "Artist"})
+    after = player(
+        source="group-queue" if new_request else "spotify",
+        current_media={
+            "title": "Snapshot title",
+            "artist": "Artist",
+            "uri": "spotify://track/1",
+            "queue_item_id": "selected-item",
+            "source_id": "group-queue" if new_request else "spotify",
+        },
+    )
     replies: list[tuple[str, JsonValue]] = [("players/all", [before])]
     if new_request:
         replies.extend(
@@ -1092,11 +1101,18 @@ def test_start_implicitly_uses_query_result(new_request: bool) -> None:
                 ("players/get", before),
                 ("player_queues/get_active_queue", queue()),
                 ("player_queues/play_media", None),
+                ("player_queues/repeat", None),
+                ("player_queues/play_media", None),
                 (
                     "player_queues/get",
                     queue(
                         state="playing",
+                        active=True,
                         is_dynamic=True,
+                        current_item={
+                            "queue_item_id": "selected-item",
+                            "media_item": track(),
+                        },
                         sources=[
                             {"uri": "radio_playlist://playlist/spotify://track/1"}
                         ],
@@ -1314,6 +1330,8 @@ def test_title_only_ranks_similarity_before_provider_order(
             ("players/get", player()),
             ("player_queues/get_active_queue", queue()),
             ("player_queues/play_media", None),
+            ("player_queues/repeat", None),
+            ("player_queues/play_media", None),
             ("player_queues/get", queue()),
             ("players/get", player()),
         ]
@@ -1327,10 +1345,11 @@ def test_title_only_ranks_similarity_before_provider_order(
         "player_queues/play_media",
         {
             "queue_id": "group-queue",
-            "media": "radio_playlist://playlist/spotify://track/1"
+            "media": "spotify://track/1"
             if first_available
-            else "radio_playlist://playlist/spotify://track/2",
+            else "spotify://track/2",
             "option": "replace",
+            "shuffle": False,
         },
     )
     assert not client.replies
@@ -1358,6 +1377,8 @@ def test_versions_use_first_available_ranked_match() -> None:
             ("players/get", player()),
             ("player_queues/get_active_queue", queue()),
             ("player_queues/play_media", None),
+            ("player_queues/repeat", None),
+            ("player_queues/play_media", None),
             ("player_queues/get", queue()),
             ("players/get", player()),
         ]
@@ -1366,7 +1387,7 @@ def test_versions_use_first_available_ranked_match() -> None:
     assert result["status"] == "started"
     assert result_object(result["seed"])["version"] == "Live"
     assert (
-        client.requests[5][1]["media"] == "radio_playlist://playlist/spotify://track/1"
+        client.requests[5][1]["media"] == "spotify://track/1"
     )
     assert not client.replies
 
@@ -1394,6 +1415,8 @@ def test_collaborator_sets_remain_candidates_without_ambiguity_refusal() -> None
             ("players/get", player()),
             ("player_queues/get_active_queue", queue()),
             ("player_queues/play_media", None),
+            ("player_queues/repeat", None),
+            ("player_queues/play_media", None),
             ("player_queues/get", queue()),
             ("players/get", player()),
         ]
@@ -1402,7 +1425,7 @@ def test_collaborator_sets_remain_candidates_without_ambiguity_refusal() -> None
     assert result["status"] == "started"
     assert result_object(result["seed"])["version"] == "Live"
     assert (
-        client.requests[4][1]["media"] == "radio_playlist://playlist/spotify://track/1"
+        client.requests[4][1]["media"] == "spotify://track/1"
     )
     assert not client.replies
 
@@ -1413,7 +1436,7 @@ def test_collaborator_sets_remain_candidates_without_ambiguity_refusal() -> None
 def test_approximate_or_zero_similarity_fallback_starts_music(
     name: str, artist: str
 ) -> None:
-    """A playable fallback starts an Endless Mix even when neither label overlaps.
+    """A playable fallback starts the selected song even when neither label overlaps.
 
     Args:
         name:
@@ -1431,6 +1454,8 @@ def test_approximate_or_zero_similarity_fallback_starts_music(
             ("players/get", player()),
             ("player_queues/get_active_queue", queue()),
             ("player_queues/play_media", None),
+            ("player_queues/repeat", None),
+            ("player_queues/play_media", None),
             ("player_queues/get", queue()),
             ("players/get", player()),
         ]
@@ -1440,7 +1465,7 @@ def test_approximate_or_zero_similarity_fallback_starts_music(
     assert result_object(result["seed"])["title"] == name
     assert result_object(result["seed"])["artists"] == [artist]
     assert (
-        client.requests[5][1]["media"] == "radio_playlist://playlist/spotify://track/1"
+        client.requests[5][1]["media"] == "spotify://track/1"
     )
     assert not client.replies
 
@@ -1461,7 +1486,7 @@ def test_explicit_dynamic_mix_and_provider_duplicates(
 
     """
     selected = player()
-    active = queue("speaker" if external else "group-queue")
+    active = queue("speaker" if external else "group-queue", repeat_mode="one")
     replies: list[tuple[str, JsonValue]] = [
         ("players/all", [selected]),
         (
@@ -1483,31 +1508,71 @@ def test_explicit_dynamic_mix_and_provider_duplicates(
     replies.extend(
         [
             ("player_queues/play_media", None),
+            ("player_queues/repeat", None),
+            ("player_queues/play_media", None),
             (
                 "player_queues/get",
                 {
                     **active,
+                    "active": observed,
                     "is_dynamic": observed,
                     "state": "playing" if observed else "idle",
                     "sources": [{"uri": "radio_playlist://playlist/spotify://track/1"}],
+                    "current_item": {
+                        "queue_item_id": "selected-item",
+                        "media_item": track(),
+                    },
                 },
             ),
-            ("players/get", player(state="playing" if observed else "idle")),
+            (
+                "players/get",
+                player(
+                    state="playing" if observed else "idle",
+                    source=str(active["queue_id"]),
+                    current_media={
+                        "title": "Song",
+                        "artist": "Artist",
+                        "uri": "spotify://track/1",
+                        "queue_item_id": "selected-item",
+                        "source_id": active["queue_id"],
+                    },
+                ),
+            ),
         ]
     )
     client = FixtureClient(replies)
     result = result_object(client.play_music(" song ", " ARTIST "))
     assert result["status"] == "started"
     assert result["confirmation"] == ("observed" if observed else "requested")
-    assert result["seed_first"] is False
-    assert (
-        "player_queues/play_media",
-        {
-            "queue_id": active["queue_id"],
-            "option": "replace",
-            "media": "radio_playlist://playlist/spotify://track/1",
-        },
-    ) in client.requests
+    assert result["mode"] == "track"
+    assert result["seed_first"] is True
+    assert result["recommendations"] == ("observed" if observed else "requested")
+    assert [
+        request for request in client.requests
+        if request[0] in {"player_queues/play_media", "player_queues/repeat"}
+    ] == [
+        (
+            "player_queues/play_media",
+            {
+                "queue_id": active["queue_id"],
+                "media": "spotify://track/1",
+                "option": "replace",
+                "shuffle": False,
+            },
+        ),
+        (
+            "player_queues/repeat",
+            {"queue_id": active["queue_id"], "repeat_mode": "off"},
+        ),
+        (
+            "player_queues/play_media",
+            {
+                "queue_id": active["queue_id"],
+                "media": "radio_playlist://playlist/spotify://track/1",
+                "option": "add",
+            },
+        ),
+    ]
     assert not any(
         "autoplay" in command or "resume" in command for command, _ in client.requests
     )
@@ -1515,60 +1580,315 @@ def test_explicit_dynamic_mix_and_provider_duplicates(
 
 
 @pytest.mark.parametrize(
-    "active,state", [(True, "playing"), (False, "playing"), (True, "idle")]
+    "mismatch",
+    [
+        "none", "same_item", "null_media_source", "no_recommendations",
+        "wrong_recommendation_seed", "queue_unavailable", "queue_inactive",
+        "queue_idle", "queue_uri", "missing_queue_item", "missing_queue_id",
+        "player_uri", "missing_player_uri", "player_item_id", "missing_player_id",
+        "player_source", "media_source", "effective_player", "player_paused",
+        "empty_queue_id", "empty_player_id", "missing_player_media",
+    ],
 )
-def test_now_playing_uses_current_track_not_seed(active: bool, state: str) -> None:
-    """Announce structured current metadata only for an active observed playing mix.
+def test_song_confirmation_requires_matching_queue_and_player_identity(
+    mismatch: str,
+) -> None:
+    """Announce only the selected song with complete matching playback provenance.
 
     Args:
-        active:
-            Whether the queue is active on its player.
-
-        state:
-            Post-dispatch playback observation.
+        mismatch:
+            Identity or route field to invalidate, or a valid observation variant.
 
     """
     selected = player()
+    current_item: dict[str, JsonValue] = {
+        "queue_item_id": "selected-item", "media_item": track(),
+    }
+    current_media: dict[str, JsonValue] = {
+        "title": "Actual Track", "artist": "First Artist",
+        "uri": "spotify://track/1", "queue_item_id": "selected-item",
+        "source_id": "group-queue",
+    }
     observed = queue(
-        state=state,
-        active=active,
-        is_dynamic=True,
+        state="playing", active=True, is_dynamic=True,
         sources=[{"uri": "radio_playlist://playlist/spotify://track/1"}],
-        current_item={
-            "media_item": track(
-                name="Actual Track",
-                artist="First Artist",
-                artists=[{"name": "First Artist"}, {"name": "Second Artist"}],
-            )
-        },
+        current_item=current_item,
     )
+    after = player(source="group-queue", current_media=current_media)
+    if mismatch == "null_media_source":
+        current_media["source_id"] = None
+    elif mismatch == "no_recommendations":
+        observed["is_dynamic"] = False
+        observed["sources"] = []
+    elif mismatch == "wrong_recommendation_seed":
+        observed["sources"] = [{"uri": "radio_playlist://playlist/spotify://track/other"}]
+    elif mismatch == "queue_unavailable":
+        observed["available"] = False
+    elif mismatch == "queue_inactive":
+        observed["active"] = False
+    elif mismatch == "queue_idle":
+        observed["state"] = "idle"
+    elif mismatch == "queue_uri":
+        current_item["media_item"] = track(uri="spotify://track/unrelated")
+    elif mismatch == "missing_queue_item":
+        observed["current_item"] = None
+    elif mismatch == "missing_queue_id":
+        current_item.pop("queue_item_id")
+    elif mismatch == "empty_queue_id":
+        current_item["queue_item_id"] = ""
+    elif mismatch == "player_uri":
+        current_media["uri"] = "spotify://track/unrelated"
+    elif mismatch == "missing_player_uri":
+        current_media.pop("uri")
+    elif mismatch == "player_item_id":
+        current_media["queue_item_id"] = "other-item"
+    elif mismatch == "missing_player_id":
+        current_media.pop("queue_item_id")
+    elif mismatch == "empty_player_id":
+        current_media["queue_item_id"] = ""
+    elif mismatch == "missing_player_media":
+        after["current_media"] = None
+    elif mismatch == "player_source":
+        after["active_source"] = "other-source"
+    elif mismatch == "media_source":
+        current_media["source_id"] = "other-source"
+    elif mismatch == "effective_player":
+        after["player_id"] = "other-player"
+    elif mismatch == "player_paused":
+        after["playback_state"] = "paused"
     client = FixtureClient(
         [
             ("players/all", [selected]),
             ("music/search", {"tracks": [track()]}),
             ("players/get", selected),
-            ("player_queues/get_active_queue", queue()),
+            ("player_queues/get_active_queue", observed if mismatch == "same_item" else queue()),
+            ("player_queues/play_media", None),
+            ("player_queues/repeat", None),
             ("player_queues/play_media", None),
             ("player_queues/get", observed),
-            (
-                "players/get",
-                player(
-                    state="playing" if active and state == "playing" else "idle",
-                    current_media={"title": "Actual Track", "artist": "First Artist"},
-                ),
-            ),
+            ("players/get", after),
         ]
     )
     result = result_object(client.play_music("Song", "Artist"))
-    if active and state == "playing":
+    if mismatch in {
+        "none", "same_item", "null_media_source", "no_recommendations",
+        "wrong_recommendation_seed",
+    }:
+        assert result["confirmation"] == "observed"
         assert result_object(result["playback"])["now_playing"] == {
             "title": "Actual Track",
             "artist": "First Artist",
         }
         assert render_music(result) == "Now playing Actual Track by First Artist."
     else:
-        assert "now_playing" not in result
+        assert result["confirmation"] == "requested"
+        assert "playback" not in result
         assert not render_music(result).startswith("Now playing")
+    assert result["recommendations"] == (
+        "requested" if mismatch in {
+            "queue_unavailable", "no_recommendations", "wrong_recommendation_seed",
+            "effective_player",
+        } else "observed"
+    )
+    assert not client.replies
+
+
+@pytest.mark.parametrize("failed_step", ["repeat", "add"])
+@pytest.mark.parametrize("failed_readback", [False, True])
+def test_song_recommendation_failure_keeps_started_track_without_retry(
+    failed_step: str, failed_readback: bool, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Follow-on setup failures preserve song confirmation and never replay or roll back.
+
+    Args:
+        failed_step:
+            Recommendation operation that raises after the song starts.
+
+        failed_readback:
+            Whether the later queue observation also fails after setup is unavailable.
+
+        caplog:
+            Captured diagnostic logs, including the preserved exception traceback.
+
+    """
+    after = player(
+        source="group-queue",
+        current_media={
+            "title": "Song", "artist": "Artist", "uri": "spotify://track/1",
+            "queue_item_id": "selected-item", "source_id": "group-queue",
+        },
+    )
+    observed = queue(
+        state="playing", active=True, is_dynamic=True,
+        sources=[{"uri": "radio_playlist://playlist/spotify://track/1"}],
+        current_item={"queue_item_id": "selected-item", "media_item": track()},
+    )
+    replies: list[tuple[str, JsonValue]] = [
+        ("players/all", [player()]),
+        ("music/search", {"tracks": [track()]}),
+        ("players/get", player()),
+        ("player_queues/get_active_queue", queue(repeat_mode="one")),
+        ("player_queues/play_media", None),
+        ("player_queues/repeat", None),
+    ]
+    if failed_step == "add":
+        replies.append(("player_queues/play_media", None))
+    replies.append(("player_queues/get", observed))
+    if not failed_readback:
+        replies.append(("players/get", after))
+    client = FixtureClient(replies)
+    request = client._request
+
+    def fail_follow_on(command: str, **args: JsonValue) -> JsonValue:
+        """Consume the scripted RPC and fail only the chosen recommendation step.
+
+        Args:
+            command:
+                Scripted Music Assistant operation.
+
+            **args:
+                Exact operation arguments recorded by the fixture client.
+
+        """
+        response = request(command, **args)
+        if command == "player_queues/get" and failed_readback:
+            raise MusicAssistantError("queue readback unavailable")
+        if (
+            command == "player_queues/repeat" or args.get("option") == "add"
+        ) and (failed_step == "repeat") == (command == "player_queues/repeat"):
+            raise MusicAssistantError(f"{failed_step} unavailable")
+        return response
+
+    with patch.object(client, "_request", side_effect=fail_follow_on):
+        result = result_object(client.play_music("Song", "Artist"))
+    assert result["status"] == "started"
+    assert result["confirmation"] == ("requested" if failed_readback else "observed")
+    assert result["seed_first"] is True
+    assert result["recommendations"] == "unavailable"
+    if failed_readback:
+        assert "playback" not in result
+    else:
+        assert result_object(result["playback"])["status"] == "playing"
+    mutations = [request for request in client.requests if request[0] in {
+        "player_queues/play_media", "player_queues/repeat",
+    }]
+    assert mutations == [
+        ("player_queues/play_media", {
+            "queue_id": "group-queue", "media": "spotify://track/1",
+            "option": "replace", "shuffle": False,
+        }),
+        ("player_queues/repeat", {"queue_id": "group-queue", "repeat_mode": "off"}),
+    ] + ([
+        ("player_queues/play_media", {
+            "queue_id": "group-queue",
+            "media": "radio_playlist://playlist/spotify://track/1", "option": "add",
+        }),
+    ] if failed_step == "add" else [])
+    assert all("autoplay" not in command for command, _ in client.requests)
+    assert "Traceback (most recent call last):" in caplog.text
+    assert f"{failed_step} unavailable" in caplog.text
+    assert not client.replies
+
+
+@pytest.mark.parametrize("failed_read", ["delayed", "queue", "player"])
+def test_song_postread_uncertainty_never_claims_playing_or_retries(
+    failed_read: str, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Delayed or failed observations acknowledge dispatch without inventing playback.
+
+    Args:
+        failed_read:
+            Delayed state or the post-dispatch RPC that fails.
+
+        caplog:
+            Captured diagnostic logs for readback failures.
+
+    """
+    replies: list[tuple[str, JsonValue]] = [
+        ("players/all", [player()]),
+        ("music/search", {"tracks": [track()]}),
+        ("players/get", player()),
+        ("player_queues/get_active_queue", queue()),
+        ("player_queues/play_media", None),
+        ("player_queues/repeat", None),
+        ("player_queues/play_media", None),
+        ("player_queues/get", queue()),
+    ]
+    if failed_read != "queue":
+        replies.append(("players/get", player(state="paused")))
+    client = FixtureClient(replies)
+    request = client._request
+
+    def fail_readback(command: str, **args: JsonValue) -> JsonValue:
+        """Consume the exact scripted trace and raise only after dispatch.
+
+        Args:
+            command:
+                Scripted Music Assistant operation.
+
+            **args:
+                Exact operation arguments recorded by the fixture client.
+
+        """
+        response = request(command, **args)
+        if command == "player_queues/get" and failed_read == "queue":
+            raise MusicAssistantError("queue readback unavailable")
+        if command == "players/get" and failed_read == "player" and len(client.requests) > 4:
+            raise MusicAssistantError("player readback unavailable")
+        return response
+
+    with patch.object(client, "_request", side_effect=fail_readback):
+        result = result_object(client.play_music("Song", "Artist"))
+    assert result["status"] == "started"
+    assert result["mode"] == "track"
+    assert result["seed_first"] is True
+    assert result["confirmation"] == "requested"
+    assert result["recommendations"] == "requested"
+    assert "playback" not in result
+    assert not render_music(result).startswith("Now playing")
+    assert len([request for request in client.requests if request[1].get("option") == "replace"]) == 1
+    assert len([request for request in client.requests if request[1].get("option") == "add"]) == 1
+    if failed_read != "delayed":
+        assert "Traceback (most recent call last):" in caplog.text
+    assert not client.replies
+
+
+def test_song_initial_dispatch_failure_propagates_without_follow_on() -> None:
+    """A rejected initial song request never triggers recommendation setup or retries."""
+    client = FixtureClient([
+        ("players/all", [player()]),
+        ("music/search", {"tracks": [track()]}),
+        ("players/get", player()),
+        ("player_queues/get_active_queue", queue()),
+        ("player_queues/play_media", None),
+    ])
+    request = client._request
+
+    def fail_start(command: str, **args: JsonValue) -> JsonValue:
+        """Reject the initial mutation after recording its exact arguments.
+
+        Args:
+            command:
+                Scripted Music Assistant operation.
+
+            **args:
+                Exact operation arguments recorded by the fixture client.
+
+        """
+        response = request(command, **args)
+        if command == "player_queues/play_media":
+            raise MusicAssistantError("initial playback unavailable")
+        return response
+
+    with (
+        patch.object(client, "_request", side_effect=fail_start),
+        pytest.raises(MusicAssistantError, match="initial playback unavailable"),
+    ):
+        client.play_music("Song", "Artist")
+    assert client.requests[-1] == (
+        "player_queues/play_media",
+        {"queue_id": "group-queue", "media": "spotify://track/1", "option": "replace", "shuffle": False},
+    )
     assert not client.replies
 
 
@@ -1648,8 +1968,15 @@ def test_prompt_context_uses_effective_observation(state: str) -> None:
     assert not client.replies
 
 
-def test_artist_only_fuzzy_dynamic_mix() -> None:
-    """Artist-only typo requests use the closest artist URI as their mix seed."""
+@pytest.mark.parametrize("title", ["", " \t"])
+def test_artist_only_fuzzy_dynamic_mix(title: str) -> None:
+    """Artist-only typo requests use the closest artist URI as their mix seed.
+
+    Args:
+        title:
+            Absent or whitespace-only song title that retains artist-radio semantics.
+
+    """
     current = player()
     client = FixtureClient(
         [
@@ -1678,8 +2005,10 @@ def test_artist_only_fuzzy_dynamic_mix() -> None:
             ("players/get", current),
         ]
     )
-    result = result_object(client.play_music(artist="Artst"))
+    result = result_object(client.play_music(title=title, artist="Artst"))
     assert result["status"] == "started"
+    assert result["mode"] == "endless_mix"
+    assert result["seed_first"] is False
     assert result_object(result["seed"])["artists"] == ["Artist"]
     assert client.requests[1] == (
         "music/search",
@@ -1688,6 +2017,17 @@ def test_artist_only_fuzzy_dynamic_mix() -> None:
     assert (
         client.requests[4][1]["media"] == "radio_playlist://playlist/spotify://artist/1"
     )
+    assert [request for request in client.requests if request[0].startswith("player_queues/")
+            and request[0] not in {"player_queues/get", "player_queues/get_active_queue"}] == [
+        (
+            "player_queues/play_media",
+            {
+                "queue_id": "group-queue",
+                "media": "radio_playlist://playlist/spotify://artist/1",
+                "option": "replace",
+            },
+        ),
+    ]
     assert not client.replies
 
 
@@ -1699,6 +2039,8 @@ def test_prior_dynamic_mix_does_not_confirm_new_seed() -> None:
             ("music/search", {"tracks": [track()]}),
             ("players/get", player()),
             ("player_queues/get_active_queue", queue()),
+            ("player_queues/play_media", None),
+            ("player_queues/repeat", None),
             ("player_queues/play_media", None),
             (
                 "player_queues/get",
@@ -1713,7 +2055,11 @@ def test_prior_dynamic_mix_does_not_confirm_new_seed() -> None:
             ("players/get", player()),
         ]
     )
-    assert result_object(client.play_music("Song"))["confirmation"] == "requested"
+    result = result_object(client.play_music("Song"))
+    assert result["confirmation"] == "requested"
+    assert result["recommendations"] == "requested"
+    assert "playback" not in result
+    assert not client.replies
 
 
 def test_track_mapping_resolves_metadata_before_fuzzy_ranking() -> None:
@@ -2414,6 +2760,8 @@ def test_candidates_and_results_logged_without_token(
             ("music/search", {"tracks": []}),
             ("players/get", player()),
             ("player_queues/get_active_queue", queue()),
+            ("player_queues/play_media", None),
+            ("player_queues/repeat", None),
             ("player_queues/play_media", None),
             ("player_queues/get", queue()),
             ("players/get", player()),

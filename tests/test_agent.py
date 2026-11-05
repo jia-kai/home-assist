@@ -355,6 +355,94 @@ def test_long_metadata_is_not_read_aloud() -> None:
 
 
 @pytest.mark.parametrize(
+    ("confirmation", "expected"),
+    [
+        ("requested", "Requested Verified Song by Artist A."),
+        ("observed", "Started Verified Song by Artist A."),
+    ],
+)
+def test_track_started_confirmation(confirmation: str, expected: str) -> None:
+    """Track starts name the selected song without announcing a mix.
+
+    Args:
+        confirmation:
+            Whether the start was requested or observed.
+
+        expected:
+            Exact spoken confirmation.
+
+    """
+    assert render_music(
+        {
+            "status": "started",
+            "mode": "track",
+            "confirmation": confirmation,
+            "seed": {"title": "Verified Song", "artists": ["Artist A", "Artist B"]},
+        }
+    ) == expected
+
+
+def test_track_started_bounds_selected_metadata() -> None:
+    """Track acknowledgements bound combined labels and only use the first artist."""
+    result: dict[str, JsonValue] = {
+        "status": "started",
+        "mode": "track",
+        "confirmation": "requested",
+        "seed": dict[str, JsonValue](
+            title="Long selected title " * 10,
+            artists=list[JsonValue](["First artist", "Second artist"] * 50),
+        ),
+    }
+    assert render_music(result) == "Requested your selection."
+
+
+@pytest.mark.parametrize(
+    ("confirmation", "expected"),
+    [
+        (
+            "requested",
+            "Requested Verified Song by Artist A. Recommendations are unavailable.",
+        ),
+        (
+            "observed",
+            "Started Verified Song by Artist A. Recommendations are unavailable.",
+        ),
+    ],
+)
+def test_track_start_reports_unavailable_recommendations(
+    confirmation: str, expected: str
+) -> None:
+    """Track success reports when recommendation setup could not be completed."""
+    assert render_music(
+        {
+            "status": "started",
+            "mode": "track",
+            "confirmation": confirmation,
+            "recommendations": "unavailable",
+            "seed": {"title": "Verified Song", "artists": ["Artist A"]},
+        }
+    ) == expected
+
+
+def test_track_start_uses_verified_playback_metadata() -> None:
+    """Observed playback metadata takes precedence over selected track metadata."""
+    result: dict[str, JsonValue] = {
+        "status": "started",
+        "mode": "track",
+        "confirmation": "observed",
+        "recommendations": "unavailable",
+        "seed": {"title": "Requested Song", "artists": ["Requested Artist"]},
+        "playback": {
+            "status": "playing",
+            "now_playing": {"title": "Verified Song", "artist": "Verified Artist"},
+        },
+    }
+    assert render_music(result) == (
+        "Now playing Verified Song by Verified Artist. Recommendations are unavailable."
+    )
+
+
+@pytest.mark.parametrize(
     "invalid",
     [
         ToolCall("get_weather", {"city": "", "country": ""}),

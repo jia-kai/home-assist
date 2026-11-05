@@ -344,8 +344,9 @@ verify the application's grounding.
 
 Music results use `hoast.agent.render_music`. It distinguishes acknowledged
 requests (“Pause requested.” / “Resume requested.”) from immediately observed
-states (“Music paused.” / “Music resumed.”), and describes new playback as a
-mix based on a bounded seed label and at most the first artist. Refusals use short
+states (“Music paused.” / “Music resumed.”). Song requests confirm a bounded
+selected title and at most the first artist, or report the verified current track.
+Artist-only requests describe a mix based on the selected artist. Refusals use short
 actionable wording; detailed reasons and candidate lists are logged rather than
 spoken. Pause/resume delegate source and queue restoration to Music Assistant's
 native player controls, including when source metadata is missing. Blank
@@ -369,15 +370,31 @@ playback. The custom Music Assistant image bypasses the Spotify daylist raw-page
 cache during forced refresh; Spotify's response and other caching may still be
 stale. The spoken result reports the current song only when an immediate
 observation verifies the player, queue, and new item against a fetched track;
-otherwise it reports only the request. A supplied title
-or artist replaces the active queue with a recommendation mix, whose seed need not
-play first. Version-only
-duplicates with identical title and artist sets use the first available ranked
-match. Title-only requests also choose the first available exact-title match
-across artists, using Music Assistant's search order. An explicit artist remains
-a strict filter; different matching collaborator sets require clarification.
-State checks cannot prevent
-server fallback during a dispatch race. See the
+otherwise it reports only the request.
+
+A song-title request replaces the queue with the selected track URI and
+`shuffle=False`, turns repeat off while the queue is finite, then adds the
+track-seeded radio playlist using a separate `option='add'` command. Music
+Assistant preserves the playing/buffered song when adding that dynamic source;
+a single replacement containing both URIs would instead let its recommendation
+pool choose the first song. Dynamic mode manages shuffle for recommendations.
+The client's `seed_first=True` describes dispatch order, not proof of playback.
+Song confirmation requires the selected URI and a shared nonempty queue-item ID
+in fresh player and active-queue snapshots, with consistent playing state and
+routing. An unrelated or stale track is not announced as the requested song.
+Recommendation setup is reported independently. Failure after starting the song
+does not replay or roll it back; the spoken result adds “Recommendations are
+unavailable.” Failed or delayed readback reports the request rather than success.
+These sequential commands and observations are not atomic with other controllers.
+
+Artist-only requests replace the queue with an artist-seeded recommendation mix;
+there is no particular first song to pin. Both modes rank available search
+results using normalized text similarity and provider order, without an exact
+match or minimum score requirement, and try reversed title/artist query order
+when needed. Duplicate normalized title/full-artist sets retain their best-ranked
+version; different collaborator sets remain ranked candidates rather than
+requiring clarification. State checks cannot prevent server fallback or
+concurrent changes during dispatch. See the
 [Music Assistant guide](../README.md#music) for
 setup, player selection, command examples, and result semantics.
 

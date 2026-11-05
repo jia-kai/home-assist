@@ -184,7 +184,7 @@ def render_music(result: JsonValue) -> str:
     """Describe verified music outcomes without claiming unobserved playback.
 
     Speak brief confirmations and next steps, without player lists or technical
-    refusal reasons. Mix labels use a bounded title and first artist only.
+    refusal reasons. Music labels use a bounded title and first artist only.
 
     Args:
         result:
@@ -225,7 +225,12 @@ def render_music(result: JsonValue) -> str:
         and isinstance(playback, dict)
         and playback.get("status") == "playing"
     ):
-        return render_music(playback)
+        answer = render_music(playback)
+        if status == "started" and data.get("mode") == "track":
+            if data.get("recommendations") == "unavailable":
+                answer += " Recommendations are unavailable."
+            return answer
+        return answer
     if (
         status in ("started", "resumed", "skipped")
         and data.get("confirmation") == "observed"
@@ -235,6 +240,20 @@ def render_music(result: JsonValue) -> str:
             title = _voice_label(playing["title"], "your selection")
             artist = _voice_label(playing["artist"], "that artist")
             return f"Now playing {title} by {artist}."
+    if status == "started" and data.get("mode") == "track":
+        seed = data["seed"]
+        artist = seed["artists"][0] if seed["artists"] else ""
+        label = (
+            f"{seed['title']} by {artist}"
+            if seed["title"] and artist
+            else seed["title"] or artist
+        )
+        label = _voice_label(label, "your selection")
+        prefix = "Started" if data["confirmation"] == "observed" else "Requested"
+        answer = f"{prefix} {label}."
+        if data.get("recommendations") == "unavailable":
+            answer += " Recommendations are unavailable."
+        return answer
     if status == "player_required":
         return "Please configure a music player."
     if status == "cannot_volume":

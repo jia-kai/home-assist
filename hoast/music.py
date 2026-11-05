@@ -5,8 +5,9 @@ its player controls do. Play may restore an idle queue or retained source; pause
 may stop playback when MA cannot pause the output. Explicit directional commands
 avoid reversing a user's play/pause intent. Commands are sent once and observations
 are not atomic with dispatch; an acknowledgement is not proof of changed playback.
-Explicit songs and artists replace a queue with a dynamic Endless Mix; its seed need not
-play first and recommendation providers determine how long it can continue.
+Explicit songs play the selected track first, followed by provider recommendations.
+Artist-only requests replace the queue with a dynamic Endless Mix. Recommendation
+providers determine how long either selection can continue.
 Spotify daylist requests instead replace the queue with a refreshed track snapshot.
 Blank play_music arguments use MA's player Play behavior without choosing new music.
 """
@@ -141,7 +142,7 @@ def declare_music_tools() -> list[Tool[Any]]:
         ),
         Tool(
             "play_music",
-            "For Spotify daylist use playlist='daylist'. No selection resumes existing playback; a song title or artist starts an endless mix from the best available search result. For 播放林俊杰的当你 use title='当你', artist='林俊杰'.",
+            "For Spotify daylist use playlist='daylist'. No selection resumes existing playback. A song title plays the best available recording first, then recommendations; artist-only requests start a mix. For 播放林俊杰的当你 use title='当你', artist='林俊杰'.",
             PlayMusicArguments,
             declaration_only,
         ),
@@ -1351,7 +1352,7 @@ class MusicClient:
     def play_music(
         self, title: str = "", artist: str = "", playlist: Literal["", "daylist"] = ""
     ) -> JsonValue:
-        """Resume playback, start an Endless Mix, or play a Spotify daylist snapshot.
+        """Resume, play a song before recommendations, or start an artist/daylist queue.
 
         Song and artist labels are search hints, not exact constraints. Choose the
         best available candidate using text similarity and provider order, trying
@@ -1359,8 +1360,11 @@ class MusicClient:
         collaborator-set clarification. Duplicate normalized title/full-artist sets
         collapse to their best-ranked version; the API has no version selector.
         Artist-only homonyms can collapse because names do not establish identity.
-        Queue state distinguishes requested from observed dynamic playback; the
-        what_is_playing result from a fresh player readback supplies rendering.
+        Title requests replace the queue with the selected track, turn repeat off,
+        then append its dynamic recommendation source without restarting playback.
+        Artist-only requests replace the queue with an artist-seeded Endless Mix.
+        A track's identity must match both queue and player snapshots before its
+        playback is confirmed; recommendation setup is observed independently.
         These observations cannot prove audible playback or endless supply.
 
         Args:
@@ -1418,7 +1422,10 @@ class MusicClient:
                 "choices": choices,
             }
         _LOGGER.info(
-            "Music selection status=ranked_match candidates=%d", len(candidates)
+            "Music selection status=ranked_match candidates=%d mode=%s uri=%s",
+            len(candidates),
+            "track_first" if args.title.strip() else "artist_mix",
+            self._redact(_text(candidates[0]["uri"])),
         )
         _LOGGER.debug("Music selected=%s", self._redact(json.dumps(candidates[0])))
         player = self._effective(selected.player_id)
@@ -1433,6 +1440,8 @@ class MusicClient:
         if not queue.available:
             raise MusicAssistantError("Music Assistant queue is unavailable")
         seed = candidates[0]
+        if args.title.strip():
+            return self._play_track(selected.player_id, player, queue, seed)
         media = f"radio_playlist://playlist/{_text(seed['uri'])}"
         self._request(
             "player_queues/play_media",
@@ -1467,6 +1476,126 @@ class MusicClient:
             "is_dynamic": observed.is_dynamic,
             "playback": playback,
         }
+
+    def _play_track(
+        self,
+        selected_player_id: str,
+        player: _Player,
+        queue: _Queue,
+        seed: dict[str, JsonValue],
+    ) -> JsonValue:
+        """Play one track first, then append recommendations without replaying it.
+
+        The single-track replace disables shuffle. Repeat must be turned off
+        while the queue is finite, before dynamic mode locks that setting. Radio
+        ADD preserves the current/buffered track; combining finite and radio URIs
+        in one replace would let MA choose a recommendation first. Follow-on
+        setup and observation failures retain the already-dispatched song and
+        report uncertainty without retries or rollback. Confirmation requires
+        matching player/queue item identity and the requested track URI.
+
+        Args:
+            selected_player_id:
+                Original configured player used to re-resolve group routing.
+
+            player:
+                Effective player observed before dispatch.
+
+            queue:
+                Available active queue selected for replacement.
+
+            seed:
+                Selected catalog track with a nonempty URI and rendering labels.
+
+        """
+        uri = _text(seed["uri"])
+        radio_uri = f"radio_playlist://playlist/{uri}"
+        self._request(
+            "player_queues/play_media",
+            queue_id=queue.queue_id,
+            media=uri,
+            option="replace",
+            shuffle=False,
+        )
+        result: dict[str, JsonValue] = {
+            "status": "started",
+            "player_id": player.player_id,
+            "queue_id": queue.queue_id,
+            "seed": seed,
+            "mode": "track",
+            "seed_first": True,
+            "confirmation": "requested",
+            "recommendations": "requested",
+        }
+        try:
+            self._request(
+                "player_queues/repeat", queue_id=queue.queue_id, repeat_mode="off"
+            )
+            self._request(
+                "player_queues/play_media",
+                queue_id=queue.queue_id,
+                media=radio_uri,
+                option="add",
+            )
+        except MusicAssistantError as error:
+            self._log_failure("song recommendation setup", error)
+            result["recommendations"] = "unavailable"
+        try:
+            observed = _parse(
+                _Queue, self._request("player_queues/get", queue_id=queue.queue_id)
+            )
+            if observed.queue_id != queue.queue_id:
+                raise MusicAssistantError(
+                    "Music Assistant returned a different queue after dispatch"
+                )
+            after = self._effective(selected_player_id)
+            _LOGGER.debug(
+                "Music song-first observation queue=%s player=%s",
+                self._redact(observed.model_dump_json()),
+                self._redact(after.model_dump_json()),
+            )
+            result["observed_state"] = after.playback_state
+            result["is_dynamic"] = observed.is_dynamic
+            if result["recommendations"] != "unavailable" and (
+                observed.available
+                and observed.is_dynamic
+                and any(source.uri == radio_uri for source in observed.sources)
+            ):
+                result["recommendations"] = "observed"
+            item = observed.current_item
+            media = after.current_media
+            if (
+                after.player_id == player.player_id
+                and after.active_source == queue.queue_id
+                and after.playback_state == "playing"
+                and observed.available
+                and observed.active
+                and observed.state == "playing"
+                and item is not None
+                and bool(item.queue_item_id)
+                and item.media_item is not None
+                and item.media_item.uri == uri
+                and media is not None
+                and media.queue_item_id == item.queue_item_id
+                and media.uri == uri
+                and media.source_id in (None, queue.queue_id)
+            ):
+                playback = self.what_is_playing(_player=after)
+                if _object(playback).get("status") == "playing":
+                    result["confirmation"] = "observed"
+                    result["playback"] = playback
+        except MusicAssistantError as error:
+            self._log_failure("song playback observation", error)
+        if result["confirmation"] == "requested":
+            _LOGGER.warning(
+                "Music song-first status=unconfirmed reason=requested_track_not_observed"
+            )
+        _LOGGER.info(
+            "Music song-first confirmation=%s recommendations=%s",
+            result["confirmation"],
+            result["recommendations"],
+        )
+        return result
 
     def _play_daylist(self) -> JsonValue:
         """Fetch Spotify's daylist and replace the selected queue with its ordered URIs.

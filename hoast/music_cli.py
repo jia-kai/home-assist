@@ -39,7 +39,8 @@ def _parser() -> argparse.ArgumentParser:
     commands.add_parser("pause", aliases=["stop"])
     play_description = (
         "Resume existing playback when title and artist are blank; "
-        "otherwise replace the queue with an Endless Mix"
+        "a title plays the selected song first, then recommendations; "
+        "artist-only requests start an Endless Mix"
     )
     play = commands.add_parser(
         "play", help=play_description, description=play_description

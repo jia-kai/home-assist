@@ -149,12 +149,13 @@ the [speech guide](docs/speech.md).
 Music Assistant must be available when Hoast starts. Remove `[music]` to disable
 this integration.
 
-“Play” resumes existing playback. A request with a song title or artist starts
-a new mix using the best available search result. Labels are hints, not exact
+“Play” resumes existing playback. A song-title request plays the best available
+recording first, then continues with recommendations. An artist-only request starts
+an artist mix. Labels are hints, not exact
 constraints: selection combines normalized text similarity with provider ranking
 and tries swapped title/artist query order when needed. It accepts approximate
 results without a minimum score, so a different recording can be selected if the
-catalog has no close match. Empty or unavailable results do not start a mix.
+catalog has no close match. Empty or unavailable results leave playback unchanged.
 Say “play some music” or “play my Spotify daylist” to request a fresh daylist
 snapshot; standalone “play” resumes instead.
 “Stop” uses Music Assistant's pause control, which can stop sources that cannot
