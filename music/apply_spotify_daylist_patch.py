@@ -7,7 +7,7 @@ PROVIDER_PATH = Path(
     "/app/venv/lib/python3.14/site-packages/"
     "music_assistant/providers/spotify/provider.py"
 )
-EXPECTED_SHA256 = "ab5fa09a7ea949ffd29de4246f6a5f7f744a2e38be2f11b40db5c3ddee2490dd"
+EXPECTED_SHA256 = "74e8a823b57e955387cf541c1b1415c4f8136d0c53d1961fc61a38c13ca75662"
 OLD = """        if cached := await self.mass.cache.get(
             cache_key, provider=self.instance_id, checksum=cache_checksum, allow_bypass=False
         ):

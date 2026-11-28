@@ -13,7 +13,7 @@ SESSION_PATH = Path(
 )
 HELPER_SOURCE = Path("/tmp/aec-reference/aec_reference.py")
 PATCH_SOURCE = Path("/tmp/aec-reference/aec_reference.patch")
-EXPECTED_SHA256 = "790be861a19e9f53397db1b5dbe590b213aab985ac755057ec55185f50437097"
+EXPECTED_SHA256 = "7a2c4850b2f983d51e92fc4ba6811fa8949991564f5c294d3748418aa7684085"
 
 
 def apply_patch(source: str, patch: str) -> str:
