@@ -6,8 +6,6 @@ services:
     restart: unless-stopped
     # Network mode must be set to host for MA to discover and stream to players (see networking note below)
     network_mode: host
-    env_file:
-      - ../music.env
     volumes:
       - ${USERDIR:-$HOME}/music-data:/data/
     environment:

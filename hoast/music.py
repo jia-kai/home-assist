@@ -39,13 +39,19 @@ from hoast.config import MusicConfig
 from hoast.llm import Tool, ToolArguments, declaration_only
 
 _MAX_BYTES = 4 * 1024 * 1024
+_RPC_TIMEOUT_SECONDS = 30
+_BATCH_PLAY_TIMEOUT_SECONDS = 60
 _SEARCH_LIMIT = 25
 _DAYLIST_ID = "37i9dQZF1EP6YuccBxUcC1"
 _LOGGER = logging.getLogger(__name__)
 
 
 class MusicAssistantError(RuntimeError):
-    """Transport, malformed response, or unsupported player operation error."""
+    """Transport, malformed response, or player operation error."""
+
+
+class _PlayerNotFoundError(MusicAssistantError):
+    """A successful players/get lookup returned null for an unregistered player."""
 
 
 class MusicArguments(ToolArguments):
@@ -761,6 +767,7 @@ class MusicClient:
     def _rpc(self, command: str, **args: JsonValue) -> JsonValue:
         """Execute one RPC, checking HTTP status and limiting responses to 4 MiB.
 
+        Allow extra response time when MA must resolve a batch of playback URIs.
         No retries are performed, including after uncertain mutation failures.
         Server error bodies and underlying exception text are never exposed.
 
@@ -782,8 +789,14 @@ class MusicClient:
             },
             method="POST",
         )
+        timeout = (
+            _BATCH_PLAY_TIMEOUT_SECONDS
+            if command == "player_queues/play_media"
+            and isinstance(args.get("media"), list)
+            else _RPC_TIMEOUT_SECONDS
+        )
         try:
-            with self._opener.open(request, timeout=30) as response:
+            with self._opener.open(request, timeout=timeout) as response:
                 if not 200 <= response.status < 300:
                     raise MusicAssistantError(f"Music Assistant HTTP {response.status}")
                 body = response.read(_MAX_BYTES + 1)
@@ -792,6 +805,10 @@ class MusicClient:
             error.close()
             detail = " (check token and permissions)" if code in {401, 403} else ""
             raise MusicAssistantError(f"Music Assistant HTTP {code}{detail}") from None
+        except TimeoutError:
+            raise MusicAssistantError(
+                f"Music Assistant timed out after {timeout} seconds"
+            ) from None
         except URLError, OSError, ValueError, HTTPException:
             raise MusicAssistantError("Music Assistant transport failed") from None
         if len(body) > _MAX_BYTES:
@@ -897,6 +914,9 @@ class MusicClient:
     def _effective(self, player_id: str) -> _Player:
         """Resolve the native sync leader and active group, rejecting routing cycles.
 
+        A null lookup means that player is not registered; non-null replies must
+        pass the normal player schema and routing checks.
+
         Args:
             player_id:
                 Selected player's identifier, re-read for every snapshot.
@@ -907,7 +927,13 @@ class MusicClient:
             if player_id in seen:
                 raise MusicAssistantError("Music Assistant player group cycle")
             seen.add(player_id)
-            player = _parse(_Player, self._request("players/get", player_id=player_id))
+            payload = self._request("players/get", player_id=player_id)
+            if payload is None:
+                raise _PlayerNotFoundError(
+                    "Music Assistant player not found "
+                    f"(players/get: {self._redact(repr(player_id))})"
+                )
+            player = _parse(_Player, payload)
             if player.player_id != player_id:
                 raise MusicAssistantError("Music Assistant returned a different player")
             if not player.available or not player.enabled or player.type == "protocol":
@@ -1169,7 +1195,8 @@ class MusicClient:
 
         MA owns idle-queue restoration, protocol/source capabilities, and group
         redirection. Source restoration is a normal play outcome. If the effective
-        player changes, report only a request acknowledgement without retrying.
+        player changes or a player disappears after acknowledgement, report only
+        a request acknowledgement without retrying.
 
         Args:
             resume:
@@ -1200,7 +1227,20 @@ class MusicClient:
             "players/cmd/play" if resume else "players/cmd/pause",
             player_id=selected.player_id,
         )
-        after = self._effective(selected.player_id)
+        try:
+            after = self._effective(selected.player_id)
+        except _PlayerNotFoundError as error:
+            _LOGGER.warning(
+                "Music tool %s confirmation=requested "
+                "reason=player_not_found_after_dispatch detail=%s",
+                "resume_music" if resume else "pause_music",
+                error,
+            )
+            return {
+                "player_id": before.player_id,
+                "status": "resumed" if resume else "paused",
+                "confirmation": "requested",
+            }
         target = (
             "playing"
             if resume

@@ -888,6 +888,119 @@ def test_acknowledgement_does_not_claim_observed_pause() -> None:
     assert result["observed_state"] == "playing"
 
 
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("grouped", [False, True])
+def test_player_disappears_after_control_dispatch(
+    resume: bool, grouped: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Acknowledged controls stay requested if the selected player or leader vanishes.
+
+    Args:
+        resume:
+            Whether to request resume rather than pause.
+
+        grouped:
+            Whether the missing player is the selected player's sync leader.
+
+        caplog:
+            Records used to distinguish a readback warning from a command error.
+
+    """
+    state = "paused" if resume else "playing"
+    command = "players/cmd/play" if resume else "players/cmd/pause"
+    tool_name = "resume_music" if resume else "pause_music"
+    status = "resumed" if resume else "paused"
+    missing_id = "leader" if grouped else "speaker"
+    selected = player(state=state, synced_to="leader" if grouped else None)
+    before: list[tuple[str, JsonValue]] = [("players/get", selected)]
+    readback: list[tuple[str, JsonValue]] = []
+    if grouped:
+        before.append(("players/get", player("leader", state=state)))
+        readback.append(("players/get", selected))
+    readback.append(("players/get", None))
+    client = FixtureClient(
+        [("players/all", [selected]), *before, (command, None), *readback]
+    )
+    caplog.set_level(logging.INFO, logger="hoast.music")
+
+    result = result_object(client.resume_music() if resume else client.pause_music())
+
+    assert result == {
+        "player_id": missing_id,
+        "status": status,
+        "confirmation": "requested",
+    }
+    assert render_music(result) == (
+        "Resume requested." if resume else "Pause requested."
+    )
+    assert [request for request in client.requests if request[0] == command] == [
+        (command, {"player_id": "speaker"})
+    ]
+    assert not client.replies
+    assert f"{tool_name} status={status} confirmation=requested" in caplog.text
+    assert any(
+        record.levelno == logging.WARNING
+        and f"{tool_name} confirmation=requested reason=player_not_found_after_dispatch"
+        in record.getMessage()
+        and repr(missing_id) in record.getMessage()
+        for record in caplog.records
+    )
+    assert not any(record.levelno >= logging.ERROR for record in caplog.records)
+
+
+def test_missing_player_before_control_dispatch(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A player missing during preflight prevents dispatch with a non-schema error.
+
+    Args:
+        caplog:
+            Records used to verify that the failed preflight is logged accurately.
+
+    """
+    client = FixtureClient([("players/all", [player()]), ("players/get", None)])
+
+    with pytest.raises(MusicAssistantError, match="player not found"):
+        client.pause_music()
+
+    assert not client.replies
+    assert "pause_music status=error" in caplog.text
+    assert "player not found" in caplog.text
+    assert "Malformed" not in caplog.text
+
+
+@pytest.mark.parametrize("payload", [False, [], {}, player(available="yes")])
+def test_malformed_player_after_control_dispatch(
+    payload: JsonValue, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Non-null invalid readbacks are validation failures, not missing players.
+
+    Args:
+        payload:
+            Invalid JSON value supplied as the post-dispatch player response.
+
+        caplog:
+            Records used to verify that the schema failure is still logged.
+
+    """
+    before = player(state="paused")
+    client = FixtureClient(
+        [
+            ("players/all", [before]),
+            ("players/get", before),
+            ("players/cmd/play", None),
+            ("players/get", payload),
+        ]
+    )
+
+    with pytest.raises(MusicAssistantError, match="Malformed Music Assistant state"):
+        client.resume_music()
+
+    assert not client.replies
+    assert "resume_music status=error" in caplog.text
+    assert "Malformed Music Assistant state" in caplog.text
+
+
 def test_pause_fallback_to_stop_is_reported_truthfully() -> None:
     """MA's pause command may stop an output without pause support."""
     before = player(
@@ -2722,6 +2835,8 @@ class Response(BytesIO):
 def install_transport(
     monkeypatch: pytest.MonkeyPatch,
     response: Response | Exception,
+    *,
+    expected_timeout: int = 30,
 ) -> tuple[MusicClient, list[Request]]:
     """Install an offline opener and retain production HTTP request objects.
 
@@ -2731,6 +2846,9 @@ def install_transport(
 
         response:
             Raw HTTP response or transport exception.
+
+        expected_timeout:
+            Expected socket timeout in seconds.
 
     """
     client = MusicClient(MusicConfig(), "offline-token")
@@ -2747,7 +2865,7 @@ def install_transport(
                 Network timeout in seconds.
 
         """
-        assert timeout == 30
+        assert timeout == expected_timeout
         requests.append(request)
         if isinstance(response, Exception):
             raise response
@@ -2778,6 +2896,22 @@ def test_http_raw_json_bearer_and_bound(monkeypatch: pytest.MonkeyPatch) -> None
         "args": {"player_id": "speaker"},
     }
     assert response.read_size == 4 * 1024 * 1024 + 1
+
+
+def test_http_batch_play_waits_longer_without_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give batch playback time to resolve tracks without retrying a mutation.
+
+    Args:
+        monkeypatch:
+            Scoped transport replacement.
+
+    """
+    client, requests = install_transport(
+        monkeypatch, TimeoutError(), expected_timeout=60
+    )
+    with pytest.raises(MusicAssistantError, match="timed out after 60 seconds"):
+        client._request("player_queues/play_media", media=["spotify://track/example"])
+    assert len(requests) == 1
 
 
 @pytest.mark.parametrize(

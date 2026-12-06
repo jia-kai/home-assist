@@ -8,6 +8,10 @@ COPY apply_spotify_daylist_patch.py /tmp/apply_spotify_daylist_patch.py
 RUN /app/venv/bin/python /tmp/apply_spotify_daylist_patch.py \
     && rm /tmp/apply_spotify_daylist_patch.py
 
-COPY airplay_mdns_launcher.py /usr/local/bin/
-ENTRYPOINT ["/app/venv/bin/python", "/usr/local/bin/airplay_mdns_launcher.py"]
-CMD ["/usr/local/bin/entrypoint.sh", "--data-dir", "/data", "--cache-dir", "/data/.cache"]
+COPY install_airplay_direct.py airplay_cache.py airplay_direct.py airplay_direct.patch /tmp/airplay-direct/
+RUN /app/venv/bin/python /tmp/airplay-direct/install_airplay_direct.py \
+    && rm -rf /tmp/airplay-direct
+
+COPY music-assistant-entrypoint.sh /usr/local/bin/
+ENTRYPOINT ["/bin/sh", "/usr/local/bin/music-assistant-entrypoint.sh"]
+CMD ["--data-dir", "/data", "--cache-dir", "/data/.cache"]

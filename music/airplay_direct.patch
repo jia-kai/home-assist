@@ -1,0 +1,327 @@
+--- provider.py
++++ provider.py
+@@ -10,11 +10,14 @@
+ import time
+ from contextlib import suppress
++from functools import partial
+ from ipaddress import IPv4Address, IPv6Address, ip_address
++from pathlib import Path
+ from typing import TYPE_CHECKING, Final, cast
+ 
+ from music_assistant_models.config_entries import ConfigEntry
+ from music_assistant_models.enums import ConfigEntryType, PlaybackState
+-from music_assistant_models.errors import MediaNotFoundError
++from music_assistant_models.errors import AlreadyRegisteredError, MediaNotFoundError
++from pyatv.core.mdns import unicast
+ from zeroconf import NonUniqueNameException, ServiceStateChange
+ from zeroconf.asyncio import AsyncServiceInfo
+ 
+@@ -40,6 +43,8 @@
+ )
+ from music_assistant.models.player_provider import PlayerProvider
+ 
++from .airplay_cache import load_target, save_target
++from .airplay_direct import DirectDiscovery, DirectRecords
+ from .constants import (
+     AIRPLAY_DISCOVERY_TYPE,
+     AIRPLAY_VOLUME_MUTE,
+@@ -101,6 +106,12 @@
+     """Player provider for AirPlay based players."""
+ 
+     reload_on_streams_network_change = True
++    _direct_discovery: DirectDiscovery | None = None
++    """Resolver and verified lease for the cached receiver, if present."""
++
++    _direct_discovery_task: asyncio.Task[None] | None = None
++    """Lifetime of the optional resolver's background refresh loop."""
++
+     _dacp_server: asyncio.Server
+     _dacp_info: AsyncServiceInfo
+     _bridge_manager: SendspinBridgeManager
+@@ -270,6 +281,85 @@
+         # lock to a single grandmaster while UDP 319/320 is bound only once.
+         await self._start_ptp_daemon()
+ 
++    async def loaded_in_mass(self) -> None:
++        """Read the persisted receiver and start direct discovery when present."""
++        await super().loaded_in_mass()
++        if self.unloading or self._direct_discovery_task is not None:
++            return
++        path = Path(self.mass.storage_path) / "homepod-mdns.json"
++        try:
++            target = await asyncio.to_thread(load_target, path)
++        except (OSError, ValueError) as err:
++            self.logger.warning("Cannot read AirPlay receiver cache; using multicast: %s", err)
++            return
++        if target is None or self.unloading or self._direct_discovery_task is not None:
++            return
++        self._direct_discovery = DirectDiscovery(
++            target, self.logger, unicast, save=partial(save_target, path)
++        )
++        self._direct_discovery_task = self.mass.create_task(
++            self._direct_discovery.run(self._apply_direct_records, self._remove_discovered_player)
++        )
++
++    async def _apply_direct_records(self, records: DirectRecords) -> None:
++        """Seed or refresh a player in place from real unicast records.
++
++        Args:
++            records:
++                Verified playback and related service records for this player.
++        """
++        if self.unloading:
++            return
++        if not (player := self.mass.players.get_player(records.player_id)):
++            await self._setup_player(
++                records.player_id, records.display_name, records.primary, direct=records
++            )
++            return
++        if not isinstance(player, AirPlayPlayer) or player.provider is not self:
++            return
++        display_name = records.display_name
++        if records.is_unicast and AIRPLAY_DISCOVERY_TYPE not in records.related:
++            if previous := player.airplay_discovery_info:
++                display_name = previous.name.removesuffix(f".{AIRPLAY_DISCOVERY_TYPE}")
++        addresses = records.primary.parsed_addresses()
++        endpoint_addresses = set(addresses)
++        # Do not retain an endpoint at the previous address after an IP change.
++        if AIRPLAY_DISCOVERY_TYPE not in records.related and (old := player.airplay_discovery_info):
++            if endpoint_addresses.isdisjoint(old.parsed_addresses()):
++                player.airplay_discovery_info = None
++        if RAOP_DISCOVERY_TYPE not in records.related and (old := player.raop_discovery_info):
++            if endpoint_addresses.isdisjoint(old.parsed_addresses()):
++                player.raop_discovery_info = None
++        # Apply the primary record last so it owns the name and address.
++        for service_type in (RAOP_DISCOVERY_TYPE, AIRPLAY_DISCOVERY_TYPE):
++            if info := records.related.get(service_type):
++                player.set_discovery_info(info, display_name)
++        if isinstance(player, AirPlayControlPlayer):
++            companion = records.related.get(COMPANION_DISCOVERY_TYPE)
++            mrp = records.related.get(MRP_DISCOVERY_TYPE)
++            if not records.is_unicast:
++                companion = next(
++                    (info for ip in addresses if (info := self._companion_info_by_address.get(ip))),
++                    None,
++                )
++                mrp = next(
++                    (info for ip in addresses if (info := self._mrp_info_by_address.get(ip))),
++                    None,
++                )
++            previous_companion = player.companion_discovery_info
++            previous_mrp = player.mrp_discovery_info
++            if companion is not None or (
++                previous_companion is not None
++                and endpoint_addresses.isdisjoint(previous_companion.parsed_addresses())
++            ):
++                await player.set_companion_discovery_info(companion)
++            if mrp is not None or (
++                previous_mrp is not None
++                and endpoint_addresses.isdisjoint(previous_mrp.parsed_addresses())
++            ):
++                await player.set_mrp_discovery_info(mrp)
++            self.dashboards.reconcile(records.player_id)
++
+     async def update_config(self, config: ProviderConfig, changed_keys: set[str]) -> None:
+         """Handle logic when the config is updated."""
+         await super().update_config(config, changed_keys)
+@@ -281,7 +371,20 @@
+     async def on_mdns_service_state_change(
+         self, name: str, state_change: ServiceStateChange, info: AsyncServiceInfo | None
+     ) -> None:
+-        """Handle MDNS service state callback."""
++        """Handle multicast state changes, deferring to a verified unicast lease.
++
++        Args:
++            name:
++                Full service instance name.
++
++            state_change:
++                Event emitted by the multicast browser.
++
++            info:
++                Resolved record, if this event provides one.
++        """
++        if self.unloading:
++            return
+         if (info and info.type == COMPANION_DISCOVERY_TYPE) or name.endswith(
+             COMPANION_DISCOVERY_TYPE
+         ):
+@@ -295,7 +398,10 @@
+                 # Service name is enough to mark the player as unavailable on 'Removed' notification
+                 raw_id, display_name = name.split(".", maxsplit=1)[0].split("@", 1)
+             else:
+-                # If we are not in a 'Removed' state, we need info to be filled to update the player
++                if state_change == ServiceStateChange.Removed and self._direct_discovery:
++                    await self._direct_discovery.native_remove(
++                        name, None, self._remove_discovered_player
++                    )
+                 return
+         elif "@" in info.name:
+             raw_id, display_name = info.name.split(".")[0].split("@", 1)
+@@ -305,18 +411,19 @@
+         else:
+             return
+         player_id = f"ap{raw_id.lower()}"
+-        # handle removed player
++        direct = self._direct_discovery
+         if state_change == ServiceStateChange.Removed:
+-            if _player := self.mass.players.get_player(player_id):
+-                # the player has become unavailable
+-                self.logger.debug("Player offline: %s", _player.display_name)
+-                # Remove the Sendspin bridge first
+-                await self._bridge_manager.remove_bridge(player_id)
+-                await self.mass.players.unregister(player_id)
+-            self.dashboards.unregister(player_id)
++            if direct is None:
++                await self._remove_discovered_player(player_id)
++            else:
++                await direct.native_remove(name, player_id, self._remove_discovered_player)
+             return
+-        # handle update for existing device
+         assert info is not None  # type guard
++        if direct is not None and await direct.remember_native(player_id, info):
++            # Refresh this receiver with the correlated records instead of
++            # allowing a multicast update to rename it or switch its interface.
++            return
++        # handle update for existing device
+         player: AirPlayPlayer | None
+         if player := cast("AirPlayPlayer | None", self.mass.players.get_player(player_id)):
+             # update the latest discovery info for existing player
+@@ -327,8 +434,38 @@
+             return
+         await self._setup_player(player_id, display_name, info)
+ 
++    async def _remove_discovered_player(self, player_id: str) -> None:
++        """Use native AirPlay teardown when a receiver loses discovery.
++
++        Args:
++            player_id:
++                Music Assistant player identifier to unregister.
++        """
++        if self.unloading:
++            return
++        if player := self.mass.players.get_player(player_id):
++            if player.provider is not self:
++                return
++            self.logger.debug("Player offline: %s", player.display_name)
++            # Remove the Sendspin bridge first.
++            await self._bridge_manager.remove_bridge(player_id)
++            if self.unloading:
++                return
++            await self.mass.players.unregister(player_id)
++        self.dashboards.unregister(player_id)
++
+     async def unload(self, is_removed: bool = False) -> None:
+-        """Handle unload/close of the provider."""
++        """Stop discovery work before tearing down the provider.
++
++        Args:
++            is_removed:
++                Whether the provider was removed from configuration.
++        """
++        if direct_task := self._direct_discovery_task:
++            direct_task.cancel()
++            await asyncio.gather(direct_task, return_exceptions=True)
++        self._direct_discovery_task = None
++        self._direct_discovery = None
+         # Unregister all dashboard endpoints
+         dashboards = getattr(self, "dashboards", None)
+         if dashboards:
+@@ -423,9 +560,29 @@
+             logging.getLogger("pyatv").setLevel(max(self.logger.level + 10, logging.INFO))
+ 
+     async def _setup_player(
+-        self, player_id: str, display_name: str, discovery_info: AsyncServiceInfo
++        self,
++        player_id: str,
++        display_name: str,
++        discovery_info: AsyncServiceInfo,
++        *,
++        direct: DirectRecords | None = None,
+     ) -> None:
+-        """Handle setup of a new player that is discovered using mdns."""
++        """Set up a receiver discovered via multicast or direct unicast.
++
++        Args:
++            player_id:
++                Stable Music Assistant identity derived from the playback service.
++
++            display_name:
++                Advertised receiver name without a RAOP identifier prefix.
++
++            discovery_info:
++                Playback service used for the initial receiver address.
++
++            direct:
++                Resolved related records for a direct receiver. Missing optional
++                records do not trigger multicast lookups for a direct receiver.
++        """
+         # return early if player is disabled in config
+         if not self.mass.config.get_raw_player_config_value(player_id, "enabled", True):
+             self.logger.debug("Ignoring %s in discovery as it is disabled.", display_name)
+@@ -440,7 +597,10 @@
+             return
+         raop_discovery_info: AsyncServiceInfo | None = None
+         airplay_discovery_info: AsyncServiceInfo | None = None
+-        if discovery_info.type == RAOP_DISCOVERY_TYPE:
++        if direct is not None:
++            airplay_discovery_info = direct.related.get(AIRPLAY_DISCOVERY_TYPE)
++            raop_discovery_info = direct.related.get(RAOP_DISCOVERY_TYPE)
++        elif discovery_info.type == RAOP_DISCOVERY_TYPE:
+             # RAOP service discovered - try to also find the AirPlay service
+             raop_discovery_info = discovery_info
+             self.logger.debug("Discovered RAOP service for %s", display_name)
+@@ -508,7 +668,10 @@
+         enhanced_control = is_apple_device(manufacturer, model)
+         companion_info: AsyncServiceInfo | None = None
+         mrp_info: AsyncServiceInfo | None = None
+-        if enhanced_control:
++        if enhanced_control and direct is not None:
++            companion_info = direct.related.get(COMPANION_DISCOVERY_TYPE)
++            mrp_info = direct.related.get(MRP_DISCOVERY_TYPE)
++        elif enhanced_control:
+             companion_info, mrp_info = await asyncio.gather(
+                 self._get_related_discovery_info(
+                     COMPANION_DISCOVERY_TYPE,
+@@ -551,7 +714,16 @@
+                 model=model,
+                 initial_volume=volume,
+             )
+-        await self.mass.players.register(player)
++        try:
++            await self.mass.players.register(player)
++        except AlreadyRegisteredError:
++            # A pending multicast setup may finish after our direct refresh, or
++            # the reverse. Keep the already registered player intact.
++            if direct is not None or (
++                self._direct_discovery is not None and self._direct_discovery.owns(player_id)
++            ):
++                return
++            raise
+ 
+         # A receiver only publishes its audio formats (and so whether it can do
+         # 24-bit) in its /info response, never in its mDNS records, so ask it
+@@ -665,7 +837,10 @@
+ 
+         addresses = self._cache_control_service(self._companion_info_by_address, info)
+         player = self._find_airplay_player(addresses)
+-        if isinstance(player, AirPlayControlPlayer):
++        if isinstance(player, AirPlayControlPlayer) and not (
++            self._direct_discovery
++            and self._direct_discovery.owns_service(player.player_id, COMPANION_DISCOVERY_TYPE)
++        ):
+             await player.set_companion_discovery_info(info)
+ 
+     async def _handle_mrp_service_state_change(
+@@ -679,7 +854,10 @@
+             return
+         addresses = self._cache_control_service(self._mrp_info_by_address, info)
+         player = self._find_airplay_player(addresses)
+-        if isinstance(player, AirPlayControlPlayer):
++        if isinstance(player, AirPlayControlPlayer) and not (
++            self._direct_discovery
++            and self._direct_discovery.owns_service(player.player_id, MRP_DISCOVERY_TYPE)
++        ):
+             await player.set_mrp_discovery_info(info)
+ 
+     async def _get_related_discovery_info(

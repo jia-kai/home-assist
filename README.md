@@ -189,9 +189,10 @@ and configure voice mode first. Review the Compose CPU affinity, memory limit,
 UID/GID and audio paths for your machine; the supplied settings target UID 1000
 with PipeWire/PulseAudio and Intel graphics.
 
-Create `.env` and `music.env` from their example files if they do not already
-exist. Keep any existing secrets. Set your tokens/API key in `.env`, and set
-`AIRPLAY_IP` in `music.env` to the fixed address of your AirPlay receiver.
+Create `.env` from `.env.example` if it does not already exist. Keep any
+existing secrets and set your tokens/API key there. Music Assistant discovers
+AirPlay receivers via mDNS on the local network. For a HomePod that sometimes
+disappears from multicast discovery, see the [receiver cache](music/README.md).
 
 ```sh
 docker compose up -d --build
