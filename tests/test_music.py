@@ -7,7 +7,7 @@ from email.message import Message
 from http.client import IncompleteRead
 from io import BytesIO
 from typing import Any, Literal
-from unittest.mock import patch
+from unittest.mock import call, patch
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
@@ -3216,11 +3216,36 @@ def test_redaction_handles_serialized_token_spellings() -> None:
         assert "token" not in result
 
 
-def test_daylist_fetches_each_snapshot_and_plays_ordered_uris() -> None:
-    """Refresh twice and replace the real queue with each ordered snapshot."""
+def daylist_track(uri: str = "spotify://track/1") -> dict[str, JsonValue]:
+    """Build a track object with the identity and provider data needed by MA.
+
+    Args:
+        uri:
+            Track URI included in the playlist response.
+
+    """
+    item_id = uri.rsplit("/", 1)[-1]
+    return track(
+        uri=uri,
+        item_id=item_id,
+        provider="spotify",
+        duration=180,
+        artists=[{
+            "name": "Artist", "item_id": "artist", "provider": "spotify",
+            "media_type": "artist",
+        }],
+        provider_mappings=[{
+            "item_id": item_id, "provider_domain": "spotify",
+            "provider_instance": "spotify-id", "available": True,
+        }],
+    )
+
+
+def test_daylist_fetches_each_snapshot_and_plays_ordered_tracks() -> None:
+    """Refresh twice and pass full track objects unchanged and in order."""
     provider: JsonValue = [{"domain": "spotify", "instance_id": "spotify-id", "available": True}]
-    first: list[JsonValue] = [track("Any song", "ZICO", "spotify://track/first"), track(uri="spotify://track/second")]
-    second: list[JsonValue] = [track(uri="spotify://track/changed")]
+    first: list[JsonValue] = [daylist_track("spotify://track/first"), daylist_track("spotify://track/second")]
+    second: list[JsonValue] = [daylist_track("spotify://track/changed")]
 
     def cycle(tracks: JsonValue) -> list[tuple[str, JsonValue]]:
         """Build one complete request cycle.
@@ -3236,7 +3261,7 @@ def test_daylist_fetches_each_snapshot_and_plays_ordered_uris() -> None:
 
     client = FixtureClient(cycle(first) + cycle(second))
     tool = client.tools()[2]
-    for expected in (["spotify://track/first", "spotify://track/second"], ["spotify://track/changed"]):
+    for expected in (first, second):
         result = tool.handler(tool.arguments.model_validate({"playlist": "daylist"}))
         assert render_music(result) == "Requested your Spotify daylist."
         assert client.requests[-3] == ("player_queues/play_media", {"queue_id": "group-queue", "media": expected, "option": "replace", "shuffle": False})
@@ -3250,6 +3275,7 @@ def test_daylist_fetches_each_snapshot_and_plays_ordered_uris() -> None:
     ([{"domain": "spotify", "instance_id": "a", "available": True}, {"domain": "spotify", "instance_id": "b", "available": True}], None),
     ([{"domain": "spotify", "instance_id": "a", "available": True}], []),
     ([{"domain": "spotify", "instance_id": "a", "available": True}], [{"uri": ""}]),
+    ([{"domain": "spotify", "instance_id": "a", "available": True}], [daylist_track(), {"uri": "spotify://track/2", "media_type": "track"}]),
 ])
 def test_daylist_invalid_retrieval_never_dispatches(providers: JsonValue, tracks: JsonValue) -> None:
     """Reject missing or ambiguous providers and unusable snapshots before playback.
@@ -3305,6 +3331,71 @@ def test_daylist_selector_rejects_song_constraints() -> None:
     assert PlayMusicArguments(title="A daylist song").playlist == ""
 
 
+def test_daylist_dispatch_failure_is_not_retried() -> None:
+    """Report uncertainty when a queue write fails without issuing another write."""
+    client = FixtureClient([
+        ("players/all", [player()]),
+        ("providers", [{"domain": "spotify", "instance_id": "a", "available": True}]),
+        ("music/playlists/playlist_tracks", [daylist_track()]),
+        ("players/get", player()),
+        ("player_queues/get_active_queue", queue()),
+    ])
+    request = client._request
+
+    def fail(command: str, **args: JsonValue) -> JsonValue:
+        """Inject a queue write failure without replacing the read fixtures.
+
+        Args:
+            command:
+                RPC to execute.
+
+            **args:
+                RPC arguments.
+
+        """
+        if command == "player_queues/play_media":
+            raise MusicAssistantError("offline")
+        return request(command, **args)
+
+    with patch.object(client, "_request", side_effect=fail) as rpc:
+        result = client.play_music(playlist="daylist")
+    writes = [entry for entry in rpc.call_args_list if entry.args[0] == "player_queues/play_media"]
+    assert writes == [call(
+        "player_queues/play_media", queue_id="group-queue", media=[daylist_track()],
+        option="replace", shuffle=False,
+    )]
+    assert not client.replies
+    assert render_music(result) == "I couldn't confirm playback. Please check the music app."
+
+
+def test_daylist_media_batch_logs_count_not_metadata(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The HTTP body retains full tracks while logs omit their provider metadata.
+
+    Args:
+        monkeypatch:
+            Scoped offline transport replacement.
+
+        caplog:
+            Captured debug records from the real RPC wrapper.
+
+    """
+    caplog.set_level(logging.DEBUG, logger="hoast.music")
+    client, requests = install_transport(
+        monkeypatch, Response(b"null"), expected_timeout=60
+    )
+    track_object = daylist_track()
+    track_object["metadata"] = {"description": "private-provider-data"}
+    batch: list[JsonValue] = [track_object]
+    client._request("player_queues/play_media", queue_id="speaker", media=batch)
+    body = requests[0].data
+    assert isinstance(body, bytes)
+    assert json.loads(body)["args"]["media"] == batch
+    assert '"media": {"count": 1}' in caplog.text
+    assert "private-provider-data" not in caplog.text
+
+
 @pytest.mark.parametrize("state,uri,expected", [
     ("playing", "spotify://track/1", "Spotify daylist is playing. Now playing Song."),
     ("paused", "spotify://track/1", "Requested your Spotify daylist."),
@@ -3328,7 +3419,7 @@ def test_daylist_speech_requires_matching_playing_observation(
     client = FixtureClient([
         ("players/all", [player()]),
         ("providers", [{"domain": "spotify", "instance_id": "a", "available": True}]),
-        ("music/playlists/playlist_tracks", [track()]),
+        ("music/playlists/playlist_tracks", [daylist_track()]),
         ("players/get", player()),
         ("player_queues/get_active_queue", queue(current_item={"queue_item_id": "old"})),
         ("player_queues/play_media", None),
@@ -3356,7 +3447,7 @@ def test_daylist_unproven_provenance_is_requested(scenario: str) -> None:
     replies: list[tuple[str, JsonValue]] = [
         ("players/all", [player()]),
         ("providers", [{"domain": "spotify", "instance_id": "a", "available": True}]),
-        ("music/playlists/playlist_tracks", [track()]),
+        ("music/playlists/playlist_tracks", [daylist_track()]),
         ("players/get", player(current_media={"uri": "spotify://track/1", "queue_item_id": before_id})),
         ("player_queues/get_active_queue", queue(current_item={"queue_item_id": None if scenario == "missing_identity" else before_id})),
         ("player_queues/play_media", None),

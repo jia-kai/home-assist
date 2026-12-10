@@ -197,6 +197,8 @@ def render_music(result: JsonValue) -> str:
     status = data["status"]
     if status == "daylist_failed":
         return "I couldn't load your Spotify daylist. Please check Spotify in the music app."
+    if status == "daylist_dispatch_unconfirmed":
+        return "I couldn't confirm playback. Please check the music app."
     if status == "started" and data.get("mode") == "daylist":
         playback = data.get("playback")
         if data.get("confirmation") == "observed" and isinstance(playback, dict):

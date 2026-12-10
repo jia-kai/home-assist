@@ -365,9 +365,11 @@ Spotify daylist request, use
 `play_music(playlist='daylist')` without title or artist. The client requires
 exactly one available Spotify provider, requests its generic daylist tracks with
 `force_refresh=True` on every call, and replaces the active queue with the ordered
-track URI snapshot, not an Endless Mix. Empty or failed retrieval does not dispatch
-playback. The custom Music Assistant image bypasses the Spotify daylist raw-page
-cache during forced refresh; Spotify's response and other caching may still be
+snapshot of full track objects, not an Endless Mix. Passing the objects directly
+avoids a serial catalog lookup per track in Music Assistant. Empty or failed
+retrieval does not dispatch playback, and a failed dispatch is not retried because
+the queue may already have changed. The custom Music Assistant image bypasses
+the Spotify daylist raw-page cache during forced refresh; responses may still be
 stale. The spoken result reports the current song only when an immediate
 observation verifies the player, queue, and new item against a fetched track;
 otherwise it reports only the request.

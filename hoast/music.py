@@ -621,7 +621,7 @@ class MusicClient:
         self._opener = build_opener(_NoRedirect())
 
     def _request(self, command: str, **args: JsonValue) -> JsonValue:
-        """Log one RPC's arguments and selected response fields without credentials.
+        """Log sanitized RPC arguments and response fields, summarizing media batches.
 
         Args:
             command:
@@ -631,7 +631,14 @@ class MusicClient:
                 Command-specific JSON arguments, redacted before logging.
 
         """
-        _LOGGER.debug("Music RPC %s args=%s", command, self._redact(json.dumps(args)))
+        logged_args = args
+        if command == "player_queues/play_media" and isinstance(
+            media := args.get("media"), list
+        ):
+            logged_args = {**args, "media": {"count": len(media)}}
+        _LOGGER.debug(
+            "Music RPC %s args=%s", command, self._redact(json.dumps(logged_args))
+        )
         try:
             result = self._rpc(command, **args)
         except MusicAssistantError as error:
@@ -1657,18 +1664,20 @@ class MusicClient:
         return result
 
     def _play_daylist(self) -> JsonValue:
-        """Fetch Spotify's daylist and replace the selected queue with its ordered URIs.
+        """Fetch Spotify's daylist and replace the selected queue with its ordered tracks.
 
         Require one available Spotify provider and a nonempty valid snapshot before
-        dispatch. Confirm only when fresh player and active queue observations
-        identify the same new queue item and a track in the snapshot. Missing or
-        inconsistent provenance yields a request acknowledgement instead.
+        dispatch. Pass full tracks so Music Assistant does not have to look up
+        each URI serially before starting. Do not retry an uncertain write.
+        Confirm only when fresh player and active queue observations identify
+        the same new queue item and a track in the snapshot. Missing or inconsistent
+        provenance yields a request acknowledgement instead.
         """
         selected = self._select()
         if isinstance(selected, dict):
             return selected
         try:
-            uris = self._daylist_uris()
+            tracks, uris = self._daylist_tracks()
         except MusicAssistantError as error:
             self._log_failure("daylist retrieval", error)
             return {"status": "daylist_failed"}
@@ -1683,13 +1692,17 @@ class MusicClient:
         queue = _parse(_Queue, value)
         if not queue.available:
             raise MusicAssistantError("Music Assistant queue is unavailable")
-        self._request(
-            "player_queues/play_media",
-            queue_id=queue.queue_id,
-            media=uris,
-            option="replace",
-            shuffle=False,
-        )
+        try:
+            self._request(
+                "player_queues/play_media",
+                queue_id=queue.queue_id,
+                media=tracks,
+                option="replace",
+                shuffle=False,
+            )
+        except MusicAssistantError as error:
+            self._log_failure("daylist playback dispatch", error)
+            return {"status": "daylist_dispatch_unconfirmed"}
         result: dict[str, JsonValue] = {
             "status": "started",
             "mode": "daylist",
@@ -1736,8 +1749,8 @@ class MusicClient:
             self._log_failure("daylist playback observation", error)
         return result
 
-    def _daylist_uris(self) -> list[JsonValue]:
-        """Return the freshly requested daylist's ordered URIs or raise on failure."""
+    def _daylist_tracks(self) -> tuple[list[JsonValue], set[str]]:
+        """Return ordered full track objects and their URIs, or reject the snapshot."""
         providers = _array(self._request("providers", provider_type="music"))
         spotify = [
             _object(value)
@@ -1760,4 +1773,19 @@ class MusicClient:
         )
         if not tracks:
             raise MusicAssistantError("Spotify daylist returned no tracks")
-        return [_text(_object(track).get("uri")) for track in tracks]
+        uris: set[str] = set()
+        for value in tracks:
+            track = _object(value)
+            if track.get("media_type") != "track":
+                raise MusicAssistantError("Spotify daylist returned a non-track item")
+            mappings = _array(track.get("provider_mappings"))
+            if not mappings:
+                raise MusicAssistantError("Spotify daylist returned an incomplete track")
+            for field in ("item_id", "provider", "name"):
+                _text(track.get(field))
+            for value_mapping in mappings:
+                mapping = _object(value_mapping)
+                for field in ("item_id", "provider_domain", "provider_instance"):
+                    _text(mapping.get(field))
+            uris.add(_text(track.get("uri")))
+        return tracks, uris
